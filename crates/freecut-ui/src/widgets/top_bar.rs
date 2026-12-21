@@ -1,12 +1,12 @@
 //! Верхняя панель: имя проекта, undo/redo, недавние проекты, экспорт.
 
-use egui::{Align, Align2, CornerRadius, Layout, Sense, Ui, Vec2};
+use egui::{Align, Align2, Layout, Sense, Ui, Vec2};
 
 use crate::{
     app::UiState,
     icons::{self, Icon},
     project_ui::{ProjectAction, reveal},
-    theme::Palette,
+    theme::{self, Control, Palette},
 };
 
 /// Высота верхней панели.
@@ -31,6 +31,14 @@ pub fn show(ui: &mut Ui, st: &mut UiState) {
             ui.columns(3, |columns| {
                 // Колонка 1: имя проекта.
                 columns[0].with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if ui.available_width() > 235. {
+                        ui.label(
+                            egui::RichText::new("FlowCut")
+                                .font(theme::semibold(16.))
+                                .color(Palette::ACCENT),
+                        );
+                        ui.separator();
+                    }
                     project_title(ui, st);
                 });
 
@@ -59,37 +67,50 @@ pub fn show(ui: &mut Ui, st: &mut UiState) {
                     if export.clicked() {
                         st.project.export_open = !st.project.export_open;
                     }
-                    ui.menu_button("Проект", |ui| {
-                        for (label, action) in [
-                            ("Новый   Ctrl+N", ProjectAction::New),
-                            ("Открыть…   Ctrl+O", ProjectAction::Open),
-                            ("Сохранить   Ctrl+S", ProjectAction::Save),
-                        ] {
-                            if ui.button(label).clicked() {
-                                st.project.action = Some(action);
-                                ui.close();
-                            }
-                        }
-                        if !st.project.settings.recents.is_empty() {
-                            ui.separator();
-                            ui.label("Недавние");
-                            for path in &st.project.settings.recents {
-                                let label = path
-                                    .file_name()
-                                    .unwrap_or(path.as_os_str())
-                                    .to_string_lossy();
-                                if ui
-                                    .button(label)
-                                    .on_hover_text(path.display().to_string())
-                                    .clicked()
-                                {
-                                    st.project.action =
-                                        Some(ProjectAction::OpenRecent(path.clone()));
+                    ui.menu_button(
+                        egui::RichText::new("Проект").color(Palette::TEXT_DIM),
+                        |ui| {
+                            for (label, action) in [
+                                ("Новый   Ctrl+N", ProjectAction::New),
+                                ("Открыть…   Ctrl+O", ProjectAction::Open),
+                                ("Сохранить   Ctrl+S", ProjectAction::Save),
+                                ("Сохранить как…   Ctrl+Shift+S", ProjectAction::SaveAs),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    st.project.action = Some(action);
                                     ui.close();
                                 }
                             }
-                        }
-                    });
+                            for (label, action) in [
+                                ("Черновики восстановления", ProjectAction::Recovery),
+                                ("Найти исходники", ProjectAction::FindMedia),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    st.project.action = Some(action);
+                                    ui.close();
+                                }
+                            }
+                            if !st.project.settings.recents.is_empty() {
+                                ui.separator();
+                                ui.label("Недавние");
+                                for path in &st.project.settings.recents {
+                                    let label = path
+                                        .file_name()
+                                        .unwrap_or(path.as_os_str())
+                                        .to_string_lossy();
+                                    if ui
+                                        .button(label)
+                                        .on_hover_text(path.display().to_string())
+                                        .clicked()
+                                    {
+                                        st.project.action =
+                                            Some(ProjectAction::OpenRecent(path.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        },
+                    );
                 });
             });
         });
@@ -99,24 +120,20 @@ pub fn show(ui: &mut Ui, st: &mut UiState) {
 /// Участвует в обычном потоке Ui (в т.ч. RTL), размер задан явно.
 fn accent_button(ui: &mut Ui, size: Vec2, label: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let bg = if resp.is_pointer_button_down_on() {
-        Palette::ACCENT_PRESSED
-    } else if resp.hovered() {
-        Palette::ACCENT_HOVER
-    } else {
-        Palette::ACCENT
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        egui::TextStyle::Button.resolve(ui.style()),
-        Palette::ACCENT_TEXT,
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let color = theme::paint_control(ui, rect, &resp, Control::Primary, true);
+    let glyph = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 19., rect.center().y),
+        Vec2::splat(16.),
     );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    Icon::Export.paint(ui.painter(), glyph, color);
+    ui.painter().text(
+        egui::pos2(rect.left() + 34., rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::semibold(14.),
+        color,
+    );
     resp
 }
 
@@ -131,44 +148,41 @@ fn project_title(ui: &mut Ui, st: &mut UiState) {
         );
         if response.lost_focus() {
             st.renaming = false;
-            st.dirty = true;
+            st.changed();
         }
     } else {
         let title = st.doc.display_name();
         let dirty_mark = if st.dirty { " •" } else { "" };
         let label = format!("{title}{dirty_mark}");
-        let galley = ui.painter().layout_no_wrap(
-            label,
-            egui::TextStyle::Button.resolve(ui.style()),
+        let g = theme::trimmed_label(
+            ui.painter(),
+            &label,
+            theme::semibold(15.),
             Palette::TEXT,
+            (ui.available_width() - 16.).max(0.),
+            false,
         );
-        let width = (galley.size().x + 16.0).min(ui.available_width());
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
-        if resp.hovered() && !st.renaming {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(6), Palette::SURFACE);
-        }
+        let width = (g.size().x + 16.).min(ui.available_width());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        theme::paint_control(ui, rect, &resp, Control::Quiet, true);
         ui.painter().with_clip_rect(rect).galley(
-            egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
-            galley,
+            egui::pos2(rect.left() + 8., rect.center().y - g.size().y * 0.5),
+            g,
             Palette::TEXT,
         );
         if resp.clicked() {
             st.renaming = true;
         }
         resp.on_hover_cursor(egui::CursorIcon::Text)
-            .on_hover_text("Нажмите, чтобы переименовать проект");
+            .on_hover_text(format!("{title}\nПереименовать проект"));
     }
 }
 
 pub fn status(ui: &mut Ui, st: &mut UiState) {
-    let missing = st
-        .doc
-        .assets
-        .iter()
-        .filter(|asset| !asset.path.is_file())
-        .count();
-    if st.notice.is_none() && missing == 0 {
+    let missing = st.project.relink.missing.rows.len();
+    let recovery = st.project.recovery.note.clone();
+    if st.notice.is_none() && missing == 0 && recovery.is_none() {
         return;
     }
     egui::Panel::top("editor_status")
@@ -178,22 +192,12 @@ pub fn status(ui: &mut Ui, st: &mut UiState) {
                 .inner_margin(8),
         )
         .show(ui, |ui| {
-            if missing != 0 {
-                ui.menu_button(
-                    format!("Отсутствуют исходники ({missing})"),
-                    |ui| {
-                        for asset in st.doc.assets.iter().filter(|asset| !asset.path.is_file()) {
-                            if ui
-                                .button(&asset.display_name)
-                                .on_hover_text(asset.path.display().to_string())
-                                .clicked()
-                            {
-                                st.project.action = Some(ProjectAction::Relink(asset.id));
-                                ui.close();
-                            }
-                        }
-                    },
-                );
+            if missing != 0 && ui.button(format!("Найти исходники ({missing})")).clicked()
+            {
+                st.project.relink.open = true;
+            }
+            if let Some(note) = recovery {
+                ui.label(egui::RichText::new(note).small().color(Palette::WARNING));
             }
             if let Some(notice) = st.notice.clone() {
                 ui.horizontal_wrapped(|ui| {

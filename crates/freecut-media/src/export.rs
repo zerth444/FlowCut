@@ -1,5 +1,6 @@
 //! Фоновый экспорт таймлайна в MP4 через локальный FFmpeg.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -7,10 +8,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use freecut_core::{AssetKind, Document, Fade, TrackKind, new_id, project::ExportSettings};
+use freecut_core::{AssetKind, Document, Fade, new_id, project::ExportSettings};
 
 use crate::{
-    Error, Result, color_filter,
+    Error, Result,
     probe::{find_tool, hide_console},
 };
 
@@ -50,7 +51,37 @@ pub fn render_named(
     cancel: &AtomicBool,
     progress: impl Fn(f64) + Sync,
 ) -> Result<Option<PathBuf>> {
+    render_named_report(doc, dir, name, settings, cancel, progress, |_| {})
+}
+
+/// Also report which originals could not be indexed, without silently promising
+/// exact frame timing for the legacy fallback.
+pub fn render_named_report(
+    doc: &Document,
+    dir: &Path,
+    name: &str,
+    settings: ExportSettings,
+    cancel: &AtomicBool,
+    progress: impl Fn(f64) + Sync,
+    fallback: impl Fn(&Path),
+) -> Result<Option<PathBuf>> {
     freecut_core::project::validate(doc)?;
+    let missing = crate::relink::export_missing(doc, cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    if !missing.is_empty() {
+        let shown = missing
+            .iter()
+            .take(6)
+            .map(|n| n.expected.display_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::Message(format!(
+            "Файл источника отсутствует. Недоступно активных исходников ({}): {shown}. Откройте «Найти исходники».",
+            missing.len()
+        )));
+    }
     let duration = doc.timeline.end_time();
     if duration <= 0.0 {
         return Err(Error::Message(
@@ -63,12 +94,90 @@ pub fn render_named(
     if ![24, 25, 30, 50, 60].contains(&fps) || ![720, 1080, 1440, 2160].contains(&height) {
         return Err(Error::Message("Неверные настройки экспорта".into()));
     }
-    let width = height * 16 / 9;
+    let [width, height] = doc.timeline.canvas.dimensions(height);
+    let mut exact = HashMap::new();
+    let mut by_original = BTreeMap::<&Path, Vec<&freecut_core::Clip>>::new();
+    for clip in doc
+        .timeline
+        .video_tracks()
+        .filter(|t| t.plays_video())
+        .flat_map(|t| &t.clips)
+    {
+        let Some(asset) = doc
+            .asset(clip.asset_id)
+            .filter(|a| a.kind == AssetKind::Video)
+        else {
+            continue;
+        };
+        if !asset.path.is_file() {
+            return Err(Error::Message(format!(
+                "Файл источника отсутствует: {}",
+                asset.path.display()
+            )));
+        }
+        by_original.entry(&asset.path).or_default().push(clip);
+    }
+    for (path, clips) in by_original {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        match crate::timing::index(path, cancel) {
+            Ok(index) => {
+                for clip in clips {
+                    if let Some(plan) = index.exact_clip(clip, fps) {
+                        exact.insert(clip.id, plan);
+                    }
+                }
+            }
+            Err(_) if cancel.load(Ordering::Relaxed) => return Ok(None),
+            Err(error) => {
+                tracing::warn!(?path,%error,"Экспорт без точного индекса кадров");
+                fallback(path);
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let animated_video = !exact.is_empty()
+        || doc
+            .timeline
+            .video_tracks()
+            .filter(|t| t.plays_video())
+            .flat_map(|t| &t.clips)
+            .any(|clip| {
+                clip.animation.video_animated()
+                    && freecut_core::animation::FrameSpan::new(
+                        clip.track_start,
+                        clip.duration(),
+                        fps,
+                    )
+                    .frames()
+                        > 0
+            });
+    // An animated export includes every CFR frame whose PTS is in [0,duration).
+    // Keep exact audio duration; do not change the legacy static command path.
+    let output_time = if animated_video {
+        freecut_core::animation::FrameSpan::new(0.0, duration, fps).end as f64 / f64::from(fps)
+    } else {
+        duration
+    };
+
     let id = new_id();
     let script = dir.join(format!(".flowcut-{id}.txt"));
     let output = dir.join(format!(".flowcut-{id}.mp4"));
     let result = (|| {
-        let (inputs, graph) = render_graph(doc, width, height, fps)?;
+        let caption_input = crate::caption_input::prepare(doc, dir, fps, duration, cancel)?;
+        let mut grades = crate::grade::Batch::default();
+        let (inputs, graph, copyts) = render_graph(
+            doc,
+            [width, height],
+            fps,
+            caption_input.is_some(),
+            &exact,
+            &mut grades,
+            cancel,
+        )?;
         fs::write(&script, graph)?;
         let hardware: &[&str] = if cfg!(target_os = "macos") {
             if settings.hevc {
@@ -91,35 +200,74 @@ pub fn render_named(
                 return Ok(None);
             }
             progress(0.0);
-            let mut command = Command::new(&ffmpeg);
+            let mut command = crate::grade::command(&ffmpeg, grades.dir())?;
+            let changed_cwd = grades.dir().is_some();
             command.args(["-y", "-nostdin", "-hide_banner", "-loglevel", "error"]);
-            for (path, offset, length) in &inputs {
-                command.args(["-protocol_whitelist", "file", "-ss", &seconds(*offset)]);
-                if let Some(length) = length {
-                    command.args(["-t", &seconds(*length)]);
-                }
-                command.arg("-i").arg(path);
+            if copyts {
+                command.arg("-copyts");
             }
-            command.arg("-/filter_complex").arg(&script).args([
-                "-map",
-                "[video]",
-                "-map",
-                "[audio]",
-                "-t",
-                &seconds(duration),
-                "-c:v",
-                codec,
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-movflags",
-                "+faststart",
-                "-progress",
-                "pipe:1",
-            ]);
+            for input in &inputs {
+                match input {
+                    Input::Audio(a) => a.append(
+                        &mut command,
+                        crate::grade::child_path(&a.path, changed_cwd)?.as_ref(),
+                    ),
+                    Input::Video {
+                        path,
+                        offset,
+                        length,
+                        exact,
+                    } => {
+                        command.args(["-protocol_whitelist", "file"]);
+                        if *exact {
+                            command.arg("-noaccurate_seek");
+                        }
+                        command.args(["-ss", offset]);
+                        if let Some(length) = length {
+                            command.args(["-t", &seconds(*length)]);
+                        }
+                        command
+                            .arg("-i")
+                            .arg(crate::grade::child_path(path, changed_cwd)?.as_ref());
+                    }
+                }
+            }
+            if let Some(text) = &caption_input {
+                command
+                    .args([
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-protocol_whitelist",
+                        "file",
+                        "-i",
+                    ])
+                    .arg(crate::grade::child_path(&text.list, changed_cwd)?.as_ref());
+            }
+            command
+                .arg("-/filter_complex")
+                .arg(crate::grade::child_path(&script, changed_cwd)?.as_ref())
+                .args([
+                    "-map",
+                    "[video]",
+                    "-map",
+                    "[audio]",
+                    "-t",
+                    &seconds(output_time),
+                    "-c:v",
+                    codec,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-movflags",
+                    "+faststart",
+                    "-progress",
+                    "pipe:1",
+                ]);
             if settings.hevc {
                 command.args(["-tag:v", "hvc1"]);
             }
@@ -135,7 +283,7 @@ pub fn render_named(
                 command.args(["-b:v", &format!("{kbps}k")]);
             }
             command
-                .arg(&output)
+                .arg(crate::grade::child_path(&output, changed_cwd)?.as_ref())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             hide_console(&mut command);
@@ -155,30 +303,65 @@ pub fn render_named(
     })();
     let _ = fs::remove_file(script);
     let _ = fs::remove_file(output);
-    result
+    if cancel.load(Ordering::Relaxed) {
+        Ok(None)
+    } else {
+        result
+    }
 }
 
-type Input = (PathBuf, f64, Option<f64>);
+enum Input {
+    Video {
+        path: PathBuf,
+        offset: String,
+        length: Option<f64>,
+        exact: bool,
+    },
+    Audio(crate::audio::Input),
+}
 
-fn render_graph(doc: &Document, width: u32, height: u32, fps: u32) -> Result<(Vec<Input>, String)> {
+fn render_graph(
+    doc: &Document,
+    [width, height]: [u32; 2],
+    fps: u32,
+    captions: bool,
+    exact: &HashMap<freecut_core::Id, crate::timing::ExactClip>,
+    grades: &mut crate::grade::Batch,
+    cancel: &AtomicBool,
+) -> Result<(Vec<Input>, String, bool)> {
     use std::fmt::Write;
+    let copyts = !exact.is_empty() || crate::audio::requires_copyts(doc, cancel)?;
     let mut inputs = Vec::new();
     let mut graph = format!("color=c=black:s={width}x{height}:r={fps}[base];\n");
     let mut video = "base".to_owned();
-    let mut audio = String::new();
-    let mut audio_count = 0;
+
     for track in doc.timeline.tracks.iter().rev() {
+        let mut under_previous = None;
         for (index, clip) in track.clips.iter().enumerate() {
             let Some(asset) = doc.asset(clip.asset_id) else {
                 continue;
             };
-            let has_video = track.kind == TrackKind::Video && asset.kind != AssetKind::Audio;
-            let has_audio = asset.has_audio
-                && !clip.separate_audio
-                && !track.muted
-                && !clip.muted
-                && clip.volume > 0.0;
-            if !has_video && !has_audio {
+            let span =
+                freecut_core::animation::FrameSpan::new(clip.track_start, clip.duration(), fps);
+            let plan = exact.get(&clip.id);
+            let in_picture_range = |clip: &freecut_core::Clip| {
+                exact.get(&clip.id).map_or_else(
+                    || {
+                        !clip.animation.video_animated()
+                            || freecut_core::animation::FrameSpan::new(
+                                clip.track_start,
+                                clip.duration(),
+                                fps,
+                            )
+                            .frames()
+                                > 0
+                    },
+                    |p| p.visible_start.max(p.span.first) < p.span.end,
+                )
+            };
+            let has_video =
+                track.plays_video() && asset.kind != AssetKind::Audio && in_picture_range(clip);
+            if !has_video {
                 continue;
             }
             if !asset.path.is_file() {
@@ -189,97 +372,159 @@ fn render_graph(doc: &Document, width: u32, height: u32, fps: u32) -> Result<(Ve
             }
             let idx = inputs.len();
             let image = asset.kind == AssetKind::Image;
-            inputs.push((
-                asset.path.clone(),
-                if image { 0.0 } else { clip.source_in },
-                (!image).then_some(clip.source_duration),
-            ));
+            if let Some(plan) = plan {
+                inputs.push(Input::Video {
+                    path: asset.path.clone(),
+                    offset: crate::snapshot::seek_seconds(plan.seek_us),
+                    length: None,
+                    exact: true,
+                });
+            } else {
+                inputs.push(Input::Video {
+                    path: asset.path.clone(),
+                    offset: seconds(if image { 0.0 } else { clip.source_in }),
+                    length: (!image).then_some(clip.source_duration),
+                    exact: false,
+                });
+            }
             let len = clip.duration();
             let start = clip.track_start;
             if has_video {
-                let _ = write!(graph, "[{idx}:V:0]setpts=(PTS-STARTPTS)/{},", clip.speed);
-                if !clip.filters.is_default() {
-                    let _ = write!(graph, "{},", color_filter(clip.filters));
-                }
-                let _ = write!(
-                    graph,
-                    "scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,"
-                );
-                // Клонирование последнего кадра сохраняет длительность стоп-кадров и VFR.
-                let _ = write!(
-                    graph,
-                    "tpad=stop_mode=clone:stop_duration={},fps={fps},trim=duration={},",
-                    seconds(if image { len } else { 2.0 / f64::from(fps) }),
-                    seconds(len)
-                );
-                push_fades(
-                    &mut graph,
-                    "fade",
-                    clip.video_fade,
-                    clip.video_fade_out,
-                    len,
-                );
-                let overlap = track.overlap(index);
-                if overlap > 0.0 {
-                    let _ = write!(
-                        graph,
-                        "format=yuva420p,fade=t=in:st=0:d={}:alpha=1,",
-                        seconds(overlap)
+                if let Some(plan) = plan {
+                    // Preroll preserves timestamps. Normalize using the container's
+                    // presentation origin, not the first video picture (it may be
+                    // delayed relative to separately rendered original audio).
+                    let clock = crate::timing::clip_clock(
+                        plan.base,
+                        plan.origin_tick,
+                        plan.origin_us,
+                        clip.source_in / clip.speed + plan.span.phase,
+                        clip.speed,
                     );
+                    let _ = write!(graph, "[{idx}:V:0]{clock},");
+                } else {
+                    let _ = write!(graph, "[{idx}:V:0]setpts=(PTS-STARTPTS)/{},", clip.speed);
                 }
-                let _ = writeln!(graph, "setpts=PTS-STARTPTS+{}/TB[v{idx}];", seconds(start));
-                let _ = writeln!(
-                    graph,
-                    "[{video}][v{idx}]overlay=eof_action=pass:repeatlast=0:enable='gte(t,{})*lt(t,{})'[o{idx}];",
-                    seconds(start),
-                    seconds(start + len)
-                );
-                video = format!("o{idx}");
-            }
-            if has_audio {
-                let _ = write!(graph, "[{idx}:a:0]asetpts=PTS-STARTPTS,");
-                if let Some(stages) = tempo_chain(clip.speed) {
-                    for rate in stages {
-                        let _ = write!(graph, "atempo={rate},");
+                if !clip.filters.is_default() {
+                    let grade = grades.plan(clip.filters)?;
+                    if let Some(chain) = grade.chain(idx) {
+                        let _ = write!(graph, "{chain},");
                     }
                 }
-                let _ = write!(
+                let size = if asset.width > 0 && asset.height > 0 {
+                    [asset.width, asset.height]
+                } else {
+                    let info = crate::probe::probe(&asset.path)?;
+                    [info.width, info.height]
+                };
+                let (dx, dy, enable) = if clip.animation.video_animated() || plan.is_some() {
+                    let tail = crate::animated_filter::video(
+                        &mut graph,
+                        idx,
+                        clip,
+                        size,
+                        [width, height],
+                        fps,
+                        image,
+                        len,
+                        span,
+                        plan,
+                    );
+                    (tail.x, tail.y, tail.enable)
+                } else {
+                    let layout = clip.transform.place(clip.framing, size, [width, height]);
+                    let [x, y, cw, ch] = layout.source;
+                    if [cw, ch] != size {
+                        let _ = write!(graph, "crop={cw}:{ch}:{x}:{y}:exact=1,");
+                    }
+                    let [dx, dy] = layout.offset;
+                    let [dw, dh] = layout.size;
+                    let _ = write!(graph, "scale={dw}:{dh},setsar=1,");
+                    if layout.opacity < 100 {
+                        let opacity = f64::from(layout.opacity) / 100.0;
+                        let _ = write!(graph, "format=rgba,colorchannelmixer=aa={opacity},");
+                    }
+                    graph.push_str("format=yuva420p,");
+                    // Клонирование последнего кадра сохраняет длительность стоп-кадров и VFR.
+                    let _ = write!(
+                        graph,
+                        "tpad=stop_mode=clone:stop_duration={},fps={fps},trim=duration={},",
+                        seconds(if image { len } else { 2.0 / f64::from(fps) }),
+                        seconds(len)
+                    );
+                    push_fades(
+                        &mut graph,
+                        "fade",
+                        clip.video_fade,
+                        clip.video_fade_out,
+                        len,
+                    );
+                    let _ = writeln!(graph, "setpts=PTS-STARTPTS+{}/TB[v{idx}];", seconds(start));
+                    (
+                        dx.to_string(),
+                        dy.to_string(),
+                        format!("gte(t,{})*lt(t,{})", seconds(start), seconds(start + len)),
+                    )
+                };
+                let overlap = track.overlap(index);
+                let old = under_previous.take();
+                if track.overlap(index + 1) > 0.0
+                    && track
+                        .clips
+                        .get(index + 1)
+                        .filter(|next| in_picture_range(next))
+                        .and_then(|c| doc.asset(c.asset_id))
+                        .is_some_and(|a| a.kind != AssetKind::Audio)
+                {
+                    let _ = writeln!(graph, "[{video}]split[q{idx}][u{idx}];");
+                    under_previous = Some(format!("u{idx}"));
+                    video = format!("q{idx}");
+                }
+                // Dissolve uses two composites over the same opaque backdrop, not two
+                // sequential alpha fades. Outside the overlap only the current clip is used.
+                let branch = old.as_deref().unwrap_or(&video);
+                let _ = writeln!(
                     graph,
-                    "aformat=sample_rates=48000:channel_layouts=stereo,apad,atrim=duration={},volume={},",
-                    seconds(len),
-                    clip.volume
+                    "[{branch}][v{idx}]overlay=x={dx}:y={dy}:alpha=straight:eof_action=pass:repeatlast=0:enable='{enable}'[o{idx}];"
                 );
-                push_fades(
-                    &mut graph,
-                    "afade",
-                    clip.audio_fade,
-                    clip.audio_fade_out,
-                    len,
-                );
-                let delay = (start * 48_000.0).round() as u64;
-                let _ = writeln!(graph, "adelay={delay}S:all=1[a{idx}];");
-                let _ = write!(audio, "[a{idx}]");
-                audio_count += 1;
+                if old.is_some() && overlap > 0.0 {
+                    let blend = format!("clip((T-{})/{},0,1)", seconds(start), seconds(overlap));
+                    let cutoff = if clip.animation.video_animated() || plan.is_some() {
+                        format!("gte(round(T*{fps}),{})", span.end)
+                    } else {
+                        format!("gte(T,{})", seconds(start + len))
+                    };
+                    let _ = writeln!(
+                        graph,
+                        "[{video}][o{idx}]blend=all_expr='if({cutoff},A,A*(1-{blend})+B*{blend})'[d{idx}];"
+                    );
+                    video = format!("d{idx}");
+                } else {
+                    video = format!("o{idx}");
+                }
             }
         }
     }
-    let _ = writeln!(graph, "[{video}]null[video];");
-    if audio_count == 0 {
-        graph.push_str("anullsrc=r=48000:cl=stereo[audio]");
-    } else {
-        let _ = write!(
+    let soundtrack = crate::audio::graph(doc, inputs.len(), copyts, cancel)?;
+    inputs.extend(soundtrack.inputs.into_iter().map(Input::Audio));
+    if captions {
+        let i = inputs.len();
+        let _ = writeln!(
             graph,
-            "{audio}amix=inputs={audio_count}:normalize=0,apad[audio]"
+            "[{i}:v:0]setpts=PTS-STARTPTS,fps={fps}:round=near,scale={width}:{height},format=rgba[caption];\n[{video}][caption]overlay=alpha=straight:eof_action=pass:repeatlast=0[video];"
         );
+    } else {
+        let _ = writeln!(graph, "[{video}]null[video];");
     }
-    Ok((inputs, graph))
+    graph.push_str(&soundtrack.graph);
+    Ok((inputs, graph, copyts))
 }
 
 fn seconds(value: f64) -> String {
     format!("{value:.8}")
 }
 
-fn push_fades(graph: &mut String, name: &str, input: Fade, output: Fade, len: f64) {
+pub(crate) fn push_fades(graph: &mut String, name: &str, input: Fade, output: Fade, len: f64) {
     use std::fmt::Write;
     for (kind, fade) in [("in", input), ("out", output)] {
         let span = fade.effective_duration(len);

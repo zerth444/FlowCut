@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use egui::{Context, Ui};
 use freecut_core::{
-    Id,
-    project::{self, ExportSettings, Recovery, Settings},
+    Document,
+    project::{self, ExportSettings, Settings},
 };
 
 use crate::app::UiState;
@@ -48,6 +48,51 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_or_large_legacy_never_uses_in_place_save() -> std::io::Result<()> {
+        use std::io::Write as _;
+        let base = std::env::var_os("FLOWCUT_QA_DIR")
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join(format!("r9-legacy-save-{}", new_id()));
+        std::fs::create_dir(&base)?;
+        let file = base.join("старый большой.flowcut");
+        let legacy = Document {
+            schema_version: 5,
+            name: "Legacy exact source".into(),
+            ..Default::default()
+        };
+        project::write_json(&file, &legacy)?;
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file)?;
+            let spaces = [b' '; 64 * 1024];
+            for _ in 0..513 {
+                f.write_all(&spaces)?;
+            }
+        }
+        let before = std::fs::read(&file)?;
+        let ctx = Context::default();
+        let mut st = UiState::new();
+        st.project.data = base.clone();
+        assert!(ProjectUi::perform(
+            &mut st,
+            &ctx,
+            ProjectAction::OpenRecent(file.clone())
+        ));
+        assert!(st.project.opened_legacy);
+        assert_eq!(st.doc.schema_version, freecut_core::SCHEMA_VERSION);
+        assert!(ProjectUi::source_requires_new(&st));
+        assert!(!ProjectUi::save_target(&mut st, &ctx, file.clone(), false));
+        assert_eq!(std::fs::read(&file)?, before);
+        let corrupted = base.join("внешне повреждённый.flowcut");
+        std::fs::write(&corrupted, b"{broken")?;
+        st.project.path = Some(corrupted);
+        st.project.opened_legacy = false;
+        assert!(ProjectUi::source_requires_new(&st));
+        st.project.path = Some(base.join("отсутствующий.flowcut"));
+        assert!(ProjectUi::source_requires_new(&st));
+        Ok(())
+    }
+
+    #[test]
     fn discard_exit_starts_empty_and_keeps_saved_project_in_recents() -> std::io::Result<()> {
         let data = std::env::temp_dir().join(format!("flowcut-startup-test-{}", new_id()));
         let result = (|| {
@@ -60,13 +105,13 @@ mod tests {
             let mut st = UiState::new();
             st.project.data.clone_from(&data);
             st.project.remember(path.clone())?;
-            ProjectUi::restore(&mut st);
+            st.doc = project::open(&path)?;
             assert_eq!(st.doc.name, "Saved project");
             st.doc.name = "Unsaved edit".into();
             st.dirty = true;
             project::write_json(
                 &data.join("recovery.json"),
-                &Recovery {
+                &project::Recovery {
                     project_path: Some(path.clone()),
                     document: st.doc.clone(),
                 },
@@ -76,7 +121,7 @@ mod tests {
             assert!(st.project.closing);
             let mut reopened = UiState::new();
             reopened.project.data.clone_from(&data);
-            ProjectUi::restore(&mut reopened);
+            ProjectUi::restore(&mut reopened, &Context::default());
             assert!(reopened.doc.name.is_empty());
             assert!(reopened.project.path.is_none());
             assert_eq!(
@@ -97,15 +142,19 @@ mod tests {
 #[derive(Clone)]
 pub(crate) enum ProjectAction {
     Save,
+    SaveAs,
     Open,
     OpenRecent(PathBuf),
     New,
     Close,
-    Relink(Id),
+    Recovery,
+    FindMedia,
 }
 
 enum ExportEvent {
     Progress(f64),
+    TimingFallback,
+    Missing(Vec<freecut_media::relink::Need>),
     Done(freecut_media::Result<Option<PathBuf>>),
 }
 
@@ -114,6 +163,7 @@ struct ExportJob {
     cancel: Arc<AtomicBool>,
     started: Instant,
     progress: f64,
+    timing_fallback: bool,
 }
 
 impl Drop for ExportJob {
@@ -122,8 +172,11 @@ impl Drop for ExportJob {
     }
 }
 
+type RecentJob = crate::timing_ui::Job<Option<(PathBuf, Document, u32)>>;
+
 pub(crate) struct ProjectUi {
     pub path: Option<PathBuf>,
+    opened_legacy: bool,
     pub settings: Settings,
     pub action: Option<ProjectAction>,
     pub confirmation: Option<ProjectAction>,
@@ -132,14 +185,17 @@ pub(crate) struct ProjectUi {
     pub closing: bool,
     pub export_name: Option<String>,
     export: Option<ExportJob>,
-    data: PathBuf,
-    autosave: Instant,
+    pub(crate) data: PathBuf,
+    pub(crate) recovery: crate::recovery_ui::State,
+    pub(crate) relink: crate::relink_ui::State,
+    startup: Option<(u64, RecentJob)>,
 }
 
 impl Default for ProjectUi {
     fn default() -> Self {
         Self {
             path: None,
+            opened_legacy: false,
             settings: Settings::default(),
             action: None,
             confirmation: None,
@@ -149,33 +205,63 @@ impl Default for ProjectUi {
             export_name: None,
             export: None,
             data: project::data_dir(),
-            autosave: Instant::now(),
+            recovery: Default::default(),
+            relink: Default::default(),
+            startup: None,
         }
     }
 }
 
 impl ProjectUi {
-    pub fn restore(st: &mut UiState) {
+    pub fn restore(st: &mut UiState, ctx: &Context) {
         let project = &mut st.project;
         project.settings =
-            project::read_json(&project.data.join("settings.json")).unwrap_or_default();
-        if let Ok(recovery) = project::read_json::<Recovery>(&project.data.join("recovery.json"))
-            && project::validate(&recovery.document).is_ok()
-        {
-            st.doc = recovery.document;
-            project.path = recovery.project_path;
-            st.dirty = true;
-            st.notice = Some("Восстановлены несохранённые изменения".into());
-            return;
+            project::read_json_limit(&project.data.join("settings.json"), 128 * 1024)
+                .unwrap_or_default();
+        project.recovery.ask_scan(&project.data, ctx, true);
+        if !project.settings.start_empty && !project.settings.recents.is_empty() {
+            let recents: Vec<_> = project.settings.recents.iter().take(12).cloned().collect();
+            let rev = st.edit_revision;
+            if let Ok(job) = crate::timing_ui::Job::start(ctx, "flowcut_recent", move |cancel| {
+                recents
+                    .into_iter()
+                    .take_while(|_| !cancel.load(Ordering::Relaxed))
+                    .find_map(|p| {
+                        project::open_limit_with_schema(&p, 32 * 1024 * 1024)
+                            .ok()
+                            .map(|(d, schema)| (p, d, schema))
+                    })
+            }) {
+                project.startup = Some((rev, job));
+            }
         }
-        if project.settings.start_empty {
-            return;
+    }
+
+    fn pulse_recent(st: &mut UiState) -> bool {
+        if st.project.recovery.open {
+            return false;
         }
-        for path in &project.settings.recents {
-            if let Ok(doc) = project::open(path) {
-                st.doc = doc;
-                project.path = Some(path.clone());
-                break;
+        let Some((rev, job)) = &st.project.startup else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(Some((path, doc, schema)))
+                if *rev == st.edit_revision
+                    && !st.dirty
+                    && st.project.path.is_none()
+                    && !st.project.recovery.open
+                    && st.project.action.is_none() =>
+            {
+                st.project.startup = None;
+                st.replace_document(doc);
+                st.project.path = Some(path);
+                st.project.opened_legacy = schema < freecut_core::SCHEMA_VERSION;
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            _ => {
+                st.project.startup = None;
+                false
             }
         }
     }
@@ -184,8 +270,8 @@ impl ProjectUi {
         project::write_json(&self.data.join("settings.json"), &self.settings)
     }
 
-    fn clear_recovery(&self) {
-        let _ = std::fs::remove_file(self.data.join("recovery.json"));
+    fn rotate_draft(st: &mut UiState, saved: bool, ctx: &Context) {
+        st.project.recovery.rotate(&st.project.data, saved, ctx);
     }
 
     fn remember(&mut self, path: PathBuf) -> std::io::Result<()> {
@@ -197,88 +283,137 @@ impl ProjectUi {
     }
 
     pub fn handle_close(st: &mut UiState, ctx: &Context) {
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if st.project.closing && st.project.export.is_some() {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if st.project.closing {
+            if st.project.export.is_some() || st.project.recovery.close_pending() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            } else if !st.project.closing && st.dirty {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                st.project.confirmation = Some(ProjectAction::Close);
-                st.playing = false;
-                ctx.request_repaint();
-            } else if st.project.export.is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                Self::close(st, ctx, st.project.settings.start_empty);
-            } else {
-                st.project.clear_recovery();
             }
+            return;
+        }
+        if !st.apply_pending_text() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        if st.dirty {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            st.project.confirmation = Some(ProjectAction::Close);
+            st.playing = false;
+            ctx.request_repaint();
+        } else if st.project.export.is_some() || st.project.recovery.close_pending() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            Self::close(st, ctx, st.project.settings.start_empty);
         }
     }
 
     pub fn tick(st: &mut UiState, ctx: &Context) -> bool {
-        let mut replaced = false;
+        let mut replaced = crate::recovery_ui::pulse(st, ctx);
+        replaced |= Self::pulse_recent(st);
         if let Some(action) = st.project.action.take() {
             match action {
-                ProjectAction::Save => {
-                    Self::save(st);
+                ProjectAction::Recovery => {
+                    st.project.recovery.ask_scan(&st.project.data, ctx, false)
                 }
-                ProjectAction::Relink(id) => replaced = Self::relink(st, id),
-                _ if st.dirty => st.project.confirmation = Some(action),
-                _ => replaced = Self::perform(st, ctx, action),
+                ProjectAction::FindMedia => st.project.relink.open = true,
+                action if st.apply_pending_text() => match action {
+                    ProjectAction::Save => {
+                        Self::save(st, ctx, false);
+                    }
+                    ProjectAction::SaveAs => {
+                        Self::save(st, ctx, true);
+                    }
+                    _ if st.dirty => st.project.confirmation = Some(action),
+                    _ => replaced |= Self::perform(st, ctx, action),
+                },
+                _ => {}
             }
         }
-        if st.dirty && !st.project.closing {
-            let interval = std::time::Duration::from_secs(20);
-            if st.project.autosave.elapsed() >= interval {
-                st.project.autosave = Instant::now();
-                let recovery = Recovery {
-                    project_path: st.project.path.clone(),
-                    document: st.doc.clone(),
-                };
-                if let Err(error) =
-                    project::write_json(&st.project.data.join("recovery.json"), &recovery)
-                {
-                    st.notice = Some(format!("Автосохранение: {error}"));
-                }
-            }
-            ctx.request_repaint_after(interval.saturating_sub(st.project.autosave.elapsed()));
-        }
+        crate::relink_ui::pulse(st, ctx);
         Self::poll_export(st);
-        if st.project.closing && st.project.export.is_none() {
+        if st.project.closing && st.project.export.is_none() && !st.project.recovery.close_pending()
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         replaced
     }
 
-    fn save(st: &mut UiState) -> bool {
+    fn source_requires_new(st: &UiState) -> bool {
+        st.project.opened_legacy
+            || st.project.path.as_deref().is_some_and(|path| {
+                project::read_json_limit::<Document>(path, 32 * 1024 * 1024)
+                    .map_or(true, |d| d.schema_version != freecut_core::SCHEMA_VERSION)
+            })
+    }
+
+    fn save(st: &mut UiState, ctx: &Context, as_copy: bool) -> bool {
+        crate::color_ui::commit(st);
+        if !st.apply_pending_text() {
+            return false;
+        }
         st.playing = false;
         st.sync_video_sound();
-        let path = st.project.path.clone().or_else(|| {
+        let recovered = st.project.recovery.origin.is_some();
+        let legacy = Self::source_requires_new(st);
+        let name = if recovered {
+            format!("{} (восстановлено).flowcut", st.doc.display_name())
+        } else if legacy {
+            format!("{} (R9).flowcut", st.doc.display_name())
+        } else {
+            format!("{}.flowcut", st.doc.display_name())
+        };
+        let on_disk = if recovered || as_copy || legacy {
+            None
+        } else {
+            st.project.path.clone()
+        };
+        let path = on_disk.or_else(|| {
             rfd::FileDialog::new()
                 .add_filter("Проект FlowCut", &["flowcut"])
-                .set_file_name(format!("{}.flowcut", st.doc.display_name()))
+                .set_file_name(name)
                 .save_file()
-                .map(|path| {
-                    if path.extension().is_none() {
-                        path.with_extension("flowcut")
+                .map(|x| {
+                    if x.extension().is_none() {
+                        x.with_extension("flowcut")
                     } else {
-                        path
+                        x
                     }
                 })
         });
         let Some(path) = path else {
             return false;
         };
+        Self::save_target(st, ctx, path, legacy || recovered)
+    }
+
+    /// Actual manual-save seam, also used by synthetic app tests without a desktop dialog.
+    pub(crate) fn save_target(
+        st: &mut UiState,
+        ctx: &Context,
+        path: PathBuf,
+        force_new: bool,
+    ) -> bool {
+        let must_create =
+            force_new || st.project.opened_legacy || st.project.recovery.origin.is_some();
         let mut doc = st.doc.clone();
         if doc.name.trim().is_empty() {
             doc.name = path
                 .file_stem()
-                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         }
-        match project::write_json(&path, &doc) {
+        let result = project::validate(&doc).and_then(|()| {
+            if must_create {
+                project::write_new(&path, &doc)
+            } else {
+                project::write_json(&path, &doc)
+            }
+        });
+        match result {
             Ok(()) => {
                 st.doc.name = doc.name;
+                st.project.opened_legacy = false;
                 st.dirty = false;
-                st.project.clear_recovery();
+                Self::rotate_draft(st, true, ctx);
                 st.project.completed = Some(path.clone());
                 st.notice = Some("Проект сохранён".into());
                 if let Err(error) = st.project.remember(path) {
@@ -286,8 +421,14 @@ impl ProjectUi {
                 }
                 true
             }
-            Err(error) => {
-                st.notice = Some(format!("Не удалось сохранить проект: {error}"));
+            Err(e) => {
+                st.notice = Some(if must_create {
+                    format!(
+                        "Копия не сохранена: нужно новое имя на диске с поддержкой файловых ссылок. Черновик не удалён. {e}"
+                    )
+                } else {
+                    format!("Не удалось сохранить проект: {e}")
+                });
                 false
             }
         }
@@ -310,17 +451,23 @@ impl ProjectUi {
                 Self::close(st, ctx, false);
                 return false;
             }
-            ProjectAction::Save | ProjectAction::Relink(_) => return false,
+            ProjectAction::Save
+            | ProjectAction::SaveAs
+            | ProjectAction::Recovery
+            | ProjectAction::FindMedia => return false,
         };
-        let doc = match path.as_deref().map(project::open).transpose() {
-            Ok(doc) => doc.unwrap_or_default(),
+        let (doc, schema) = match path.as_deref().map(project::open_with_schema).transpose() {
+            Ok(doc) => doc.unwrap_or((Document::default(), freecut_core::SCHEMA_VERSION)),
             Err(error) => {
                 st.notice = Some(format!("Не удалось открыть проект: {error}"));
                 return false;
             }
         };
-        st.project.clear_recovery();
+        Self::rotate_draft(st, false, ctx);
+        st.project.startup = None;
+        st.project.relink = Default::default();
         st.replace_document(doc);
+        st.project.opened_legacy = schema < freecut_core::SCHEMA_VERSION;
         st.project.path = None;
         if let Some(path) = path
             && let Err(error) = st.project.remember(path)
@@ -340,38 +487,14 @@ impl ProjectUi {
             st.notice = Some(format!("Не удалось сохранить настройки запуска: {error}"));
             return;
         }
-        st.project.clear_recovery();
+        Self::rotate_draft(st, false, ctx);
         st.project.closing = true;
         if let Some(export) = &st.project.export {
             export.cancel.store(true, Ordering::Relaxed);
             st.notice = Some("Останавливаем экспорт перед закрытием…".into());
-        } else {
+        } else if !st.project.recovery.close_pending() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-    }
-
-    fn relink(st: &mut UiState, id: Id) -> bool {
-        let Some(asset) = st.doc.asset(id) else {
-            return false;
-        };
-        let Some(path) = rfd::FileDialog::new().pick_file() else {
-            return false;
-        };
-        match crate::app::import_asset(path) {
-            Ok((replacement, _))
-                if replacement.kind == asset.kind
-                    && replacement.duration + 1e-6 >= asset.duration =>
-            {
-                if let Some(asset) = st.doc.assets.iter_mut().find(|asset| asset.id == id) {
-                    *asset = freecut_core::Asset { id, ..replacement };
-                    st.dirty = true;
-                    return true;
-                }
-            }
-            Ok(_) => st.notice = Some("Выберите источник того же типа и длительности".into()),
-            Err(error) => st.notice = Some(error),
-        }
-        false
     }
 
     pub fn confirmation(ui: &mut Ui, st: &mut UiState) -> bool {
@@ -403,7 +526,7 @@ impl ProjectUi {
                             "Сохранить и продолжить"
                         })
                         .clicked()
-                        && Self::save(st)
+                        && Self::save(st, ui.ctx(), false)
                     {
                         replaced = Self::perform(st, ui.ctx(), action.clone());
                         keep = closing && !st.project.closing;
@@ -473,33 +596,54 @@ impl ProjectUi {
                     }
                     return;
                 }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.label("Имя файла");
-                    let name = st
-                        .project
-                        .export_name
-                        .get_or_insert_with(|| st.doc.display_name());
-                    ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-                    ui.label(
-                        egui::RichText::new("Расширение .mp4 добавляется автоматически").small(),
-                    );
-                    let before = st.project.settings.export;
-                    export_settings(ui, &mut st.project.settings.export);
-                    let mut persist = before != st.project.settings.export;
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    let start = ui
+                        .add_enabled(st.duration() > 0., egui::Button::new("Экспортировать"))
+                        .clicked();
                     ui.separator();
-                    if let Some(path) = &st.project.settings.export_dir {
-                        ui.label(path.display().to_string());
-                    }
-                    if ui.button("Выбрать папку").clicked() {
-                        persist |= Self::choose_export_dir(st);
-                    }
-                    if persist {
-                        Self::persist_settings(st);
-                    }
-                    if ui
-                        .add_enabled(st.duration() > 0.0, egui::Button::new("Экспортировать"))
-                        .clicked()
-                    {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.label("Имя файла");
+                                let name = st
+                                    .project
+                                    .export_name
+                                    .get_or_insert_with(|| st.doc.display_name());
+                                ui.add(
+                                    egui::TextEdit::singleline(name).desired_width(f32::INFINITY),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Расширение .mp4 добавляется автоматически",
+                                    )
+                                    .small(),
+                                );
+                                let before = st.project.settings.export;
+                                export_settings(ui, &mut st.project.settings.export);
+                                let [w, h] = st
+                                    .doc
+                                    .timeline
+                                    .canvas
+                                    .dimensions(st.project.settings.export.height);
+                                ui.label(format!(
+                                    "Холст {}  ·  {w} × {h}",
+                                    st.doc.timeline.canvas.label()
+                                ));
+                                let mut persist = before != st.project.settings.export;
+                                ui.separator();
+                                if let Some(path) = &st.project.settings.export_dir {
+                                    ui.label(path.display().to_string());
+                                }
+                                if ui.button("Выбрать папку").clicked() {
+                                    persist |= Self::choose_export_dir(st);
+                                }
+                                if persist {
+                                    Self::persist_settings(st);
+                                }
+                            })
+                    });
+                    if start {
                         Self::start_export(st, ui.ctx());
                     }
                 });
@@ -526,6 +670,10 @@ impl ProjectUi {
     }
 
     fn start_export(st: &mut UiState, ctx: &Context) {
+        crate::color_ui::commit(st);
+        if !st.apply_pending_text() {
+            return;
+        }
         st.playing = false;
         let raw_name = st.project.export_name.as_deref().unwrap_or("").trim();
         let name = if raw_name.len() >= 4
@@ -570,7 +718,13 @@ impl ProjectUi {
         match std::thread::Builder::new()
             .name("flowcut_export".into())
             .spawn(move || {
-                let result = freecut_media::export::render_named(
+                let absent = freecut_media::relink::export_missing(&doc, &signal);
+                if !absent.is_empty() {
+                    let _ = tx.send(ExportEvent::Missing(absent));
+                    repaint.request_repaint();
+                    return;
+                }
+                let result = freecut_media::export::render_named_report(
                     &doc,
                     &dir,
                     &name,
@@ -578,6 +732,10 @@ impl ProjectUi {
                     &signal,
                     |progress| {
                         let _ = tx.send(ExportEvent::Progress(progress));
+                        repaint.request_repaint();
+                    },
+                    |_| {
+                        let _ = tx.send(ExportEvent::TimingFallback);
                         repaint.request_repaint();
                     },
                 );
@@ -590,6 +748,7 @@ impl ProjectUi {
                     cancel,
                     started: Instant::now(),
                     progress: 0.0,
+                    timing_fallback: false,
                 });
                 st.project.completed = None;
                 st.notice = None;
@@ -611,9 +770,22 @@ impl ProjectUi {
                     job.progress = progress;
                     continue;
                 }
+                Ok(ExportEvent::Missing(rows)) => {
+                    st.project.relink.force_missing(rows);
+                    "Экспорт не начат: отсутствуют используемые исходники. Найдите их в списке."
+                        .into()
+                }
+                Ok(ExportEvent::TimingFallback) => {
+                    job.timing_fallback = true;
+                    continue;
+                }
                 Ok(ExportEvent::Done(Ok(Some(path)))) => {
                     st.project.completed = Some(path);
-                    "Экспорт готов".into()
+                    if job.timing_fallback {
+                        "Экспорт готов. Для части исходников использована приблизительная синхронизация кадров.".into()
+                    } else {
+                        "Экспорт готов".into()
+                    }
                 }
                 Ok(ExportEvent::Done(Ok(None))) => "Экспорт отменён".into(),
                 Ok(ExportEvent::Done(Err(error))) => format!("Ошибка экспорта: {error}"),

@@ -10,7 +10,7 @@ use freecut_core::TrackKind;
 use crate::{
     app::{AssetDragPayload, TimelineDrop, TrimSide, TrimState, UiState},
     icons,
-    theme::{Palette, alpha},
+    theme::{self, Control, Palette, alpha},
 };
 
 /// Общая высота таймлайна.
@@ -31,23 +31,42 @@ const ZOOM_SLIDER_W: f32 = 120.0;
 
 pub(crate) fn show(ui: &mut Ui, st: &mut UiState) -> Option<TimelineDrop> {
     let mut destination = None;
+    // Only the initial splitter position follows viewport height. A saved/manual split stays user-controlled.
+    let viewport_h = ui.input(|i| {
+        i.raw
+            .screen_rect
+            .unwrap_or_else(|| i.content_rect())
+            .height()
+    });
+    let available_h = ui
+        .available_height()
+        .min(viewport_h - super::top_bar::BAR_HEIGHT);
+    let default_h = ((available_h - 568.) * 0.18 + 232.).clamp(205., PANEL_HEIGHT);
+    let min_h = if available_h < 630. { 153. } else { 190. };
     egui::Panel::bottom("timeline_panel")
-        .default_size(PANEL_HEIGHT)
-        .min_size(214.0)
+        .default_size(default_h)
+        .min_size(min_h)
         .max_size(600.0)
         .frame(egui::Frame::new().fill(Palette::PANEL))
         .show_separator_line(false)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0; // ряды вплотную: линейка, дорожки и плейхед совпадают по y
             let zone = ui.available_rect_before_wrap();
-            ui.vertical(|ui| {
-                toolbar(ui, st);
-                st.scroll = st
-                    .scroll
-                    .clamp(0.0, max_timeline_scroll(st, zone.width() - HEADER_W));
-                ruler_row(ui, st);
-                destination = tracks_and_interactions(ui, st);
-            });
+            // The tracks draw absolute hit regions, including the partially visible last row.
+            // Those regions must never enlarge the outer Panel and persist an unintended splitter size.
+            ui.allocate_exact_size(zone.size(), Sense::hover());
+            let mut deck = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("timeline-deck-layout")
+                    .max_rect(zone),
+            );
+            deck.set_clip_rect(deck.clip_rect().intersect(zone));
+            toolbar(&mut deck, st);
+            st.scroll = st
+                .scroll
+                .clamp(0.0, max_timeline_scroll(st, zone.width() - HEADER_W));
+            ruler_row(&mut deck, st);
+            destination = tracks_and_interactions(&mut deck, st);
             if st.trim.is_some() && !ui.input(|i| i.pointer.primary_down()) {
                 st.finish_trim();
             }
@@ -57,20 +76,98 @@ pub(crate) fn show(ui: &mut Ui, st: &mut UiState) -> Option<TimelineDrop> {
             // Колесо и Ctrl+колесо работают по всей высоте таймлайна.
             wheel_scroll_and_zoom(ui, zone, st);
         });
+    track_dialogs(ui.ctx(), st);
+    crate::text_ui::dialogs(ui.ctx(), st);
     destination
+}
+
+fn track_dialogs(ctx: &egui::Context, st: &mut UiState) {
+    if let Some((id, clips, linked)) = st.pending_track_remove {
+        egui::Modal::new(egui::Id::unique("remove_track_confirm")).show(ctx, |ui| {
+            ui.heading("Удалить дорожку?");
+            ui.label(format!(
+                "Клипов на дорожке: {clips}. Связанных клипов вне неё: {linked}."
+            ));
+            ui.label("Исходные файлы и медиатека сохранятся. Действие можно отменить.");
+            ui.horizontal(|ui| {
+                if ui.button("Отмена").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    st.pending_track_remove = None;
+                }
+                if ui.button("Удалить дорожку").clicked() {
+                    st.remove_track(id, true);
+                }
+            });
+        });
+    }
+    if let Some((id, mut name)) = st.rename_track_buffer.take() {
+        let mut accept = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("rename_track")).show(ctx, |ui| {
+            ui.heading("Имя дорожки");
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut name)
+                    .char_limit(64)
+                    .desired_width(230.0),
+            );
+            if !field.has_focus() && !field.lost_focus() {
+                field.request_focus();
+            }
+            ui.horizontal(|ui| {
+                cancel =
+                    ui.button("Отмена").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+                accept = ui
+                    .add_enabled(!name.trim().is_empty(), egui::Button::new("Сохранить"))
+                    .clicked()
+                    || (!name.trim().is_empty()
+                        && field.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            });
+        });
+        if accept && !cancel {
+            st.rename_track(id, &name);
+        } else if !cancel {
+            st.rename_track_buffer = Some((id, name));
+        }
+    }
 }
 
 // ------------------------------------------------------------------ toolbar --
 
 fn toolbar(ui: &mut Ui, st: &mut UiState) {
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), TOOLBAR_H), Sense::hover());
-    let c = rect.center().y;
-
+    let narrow = ui.available_width() < 615.;
+    let height = if narrow { TOOLBAR_H + 28. } else { TOOLBAR_H };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    let c = if narrow {
+        rect.top() + 17.
+    } else {
+        rect.center().y
+    };
+    let deck_title = rect.width() > 730.;
+    ui.painter().rect_filled(rect, 0, Palette::PANEL_UPPER);
+    if deck_title {
+        ui.painter().text(
+            Pos2::new(rect.left() + 12., c),
+            Align2::LEFT_CENTER,
+            "Монтаж",
+            theme::semibold(16.),
+            Palette::TEXT,
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(rect.left() + HEADER_W - 4., c - 8.),
+                Pos2::new(rect.left() + HEADER_W - 4., c + 8.),
+            ],
+            Stroke::new(1., Palette::STROKE),
+        );
+    }
     // Слева: split и магнит.
     let buttons_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 8.0, c - 13.0),
-        Vec2::new(145.0, 26.0),
+        Pos2::new(
+            rect.left() + if deck_title { HEADER_W + 4. } else { 8. },
+            c - 13.0,
+        ),
+        Vec2::new(312.0, 26.0),
     );
     let mut buttons = ui.new_child(
         egui::UiBuilder::new()
@@ -82,41 +179,95 @@ fn toolbar(ui: &mut Ui, st: &mut UiState) {
         &mut buttons,
         icons::Icon::Split,
         Vec2::new(28.0, 26.0),
-        st.split_target().is_some(),
+        if st.text.selected.is_some() {
+            st.can_split_text()
+        } else {
+            st.split_target().is_some()
+        },
     );
     if split
         .on_hover_text("Разделить клип по плейхеду (S)")
         .clicked()
     {
-        st.split_at_playhead();
+        st.split_or_media();
     }
     magnet_toggle(&mut buttons, st);
     if buttons
-        .add_enabled(st.selected_clip.is_some(), egui::Button::new("Удалить"))
+        .add_enabled(
+            st.selected_clip.is_some() || st.text.selected.is_some(),
+            egui::Button::new(egui::RichText::new("Удалить").color(Palette::DANGER)),
+        )
         .clicked()
     {
-        st.delete_selected(true);
+        st.delete_or_media(true);
     }
+
+    buttons
+        .menu_button(
+            if rect.width() < 560.0 {
+                "+"
+            } else {
+                "+ Дорожка"
+            },
+            |ui| {
+                if ui.button("Видеодорожка").clicked() {
+                    st.add_track(TrackKind::Video);
+                    ui.close();
+                }
+                if ui.button("Аудиодорожка").clicked() {
+                    st.add_track(TrackKind::Audio);
+                    ui.close();
+                }
+                ui.separator();
+                ui.label("Верхние видеодорожки рисуются поверх нижних.");
+            },
+        )
+        .response
+        .on_hover_text("Добавить дорожку");
+
+    crate::text_ui::toolbar(&mut buttons, st);
 
     // Справа (справа налево): «Подогнать», плюс, слайдер, минус.
     // Сплошные константные шаги, привязка к правому краю — ничего не «съезжает».
+    let c = if narrow { rect.bottom() - 15. } else { c };
     let right = rect.right() - 10.0;
-    let fit_rect = Rect::from_min_size(Pos2::new(right - FIT_W, c - 13.0), Vec2::new(FIT_W, 26.0));
+    let gap = 6.0;
+    let slot_h = 12.0;
+    // egui places a native horizontal Slider at the top of an undersized put()
+    // slot and expands it to the larger of Body text height and interact height.
+    // Register the exact-size buttons in the original Fit, +, rail, − order.
+    let thickness = ui
+        .text_style_height(&TextStyle::Body)
+        .max(ui.spacing().interact_size.y);
+    let cy = c + (thickness - slot_h).max(0.0) * 0.5;
+    let fit_rect = Rect::from_min_size(Pos2::new(right - FIT_W, cy - 13.0), Vec2::new(FIT_W, 26.0));
+    let plus_rect = Rect::from_min_size(
+        Pos2::new(fit_rect.left() - 10.0 - ZOOM_BTN, cy - ZOOM_BTN / 2.0),
+        Vec2::splat(ZOOM_BTN),
+    );
+    let slider_rect = Rect::from_min_size(
+        Pos2::new(
+            plus_rect.left() - gap - ui.spacing().slider_width,
+            c - slot_h / 2.0,
+        ),
+        Vec2::new(ZOOM_SLIDER_W, slot_h),
+    );
+    let minus_rect = Rect::from_min_size(
+        Pos2::new(slider_rect.left() - gap - ZOOM_BTN, plus_rect.top()),
+        Vec2::splat(ZOOM_BTN),
+    );
+    ui.painter()
+        .rect_filled(minus_rect.union(plus_rect), 5, Palette::PANEL);
+
     let fit = ui.interact(fit_rect, ui.scope_id().with("timeline_fit"), Sense::click());
-    if fit.hovered() {
-        ui.painter()
-            .rect_filled(fit_rect, CornerRadius::same(6), Palette::SURFACE);
-    }
+    fit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Подогнать таймлайн"));
+    let color = theme::paint_control(ui, fit_rect, &fit, Control::Quiet, true);
     ui.painter().text(
         fit_rect.center(),
         Align2::CENTER_CENTER,
         "Подогнать",
-        TextStyle::Small.resolve(ui.style()),
-        if fit.hovered() {
-            Palette::TEXT
-        } else {
-            Palette::TEXT_DIM
-        },
+        theme::medium(12.),
+        color,
     );
     if fit.clicked() {
         st.pps =
@@ -125,61 +276,48 @@ fn toolbar(ui: &mut Ui, st: &mut UiState) {
     }
     fit.on_hover_text("Показать весь таймлайн");
 
-    let plus_rect = Rect::from_min_size(
-        Pos2::new(fit_rect.left() - 8.0 - ZOOM_BTN, c - 12.0),
-        Vec2::splat(ZOOM_BTN),
-    );
     let plus_resp = ui.interact(
         plus_rect,
         ui.scope_id().with("timeline_zoom_plus"),
         Sense::click(),
     );
-    zoom_btn(ui, plus_rect, &plus_resp, icons::Icon::Plus);
     if plus_resp.clicked() {
         st.pps = (st.pps * 1.25).min(MAX_PPS);
     }
-
-    let slider_rect = Rect::from_min_size(
-        Pos2::new(plus_rect.left() - 8.0 - ZOOM_SLIDER_W, c - 6.0),
-        Vec2::new(ZOOM_SLIDER_W, 12.0),
-    );
     let slider = egui::Slider::new(&mut st.pps, MIN_PPS..=MAX_PPS)
         .logarithmic(true)
         .show_value(false);
-    ui.put(slider_rect, slider);
-
-    let minus_rect = Rect::from_min_size(
-        Pos2::new(slider_rect.left() - 8.0 - ZOOM_BTN, c - 12.0),
-        Vec2::splat(ZOOM_BTN),
-    );
+    zoom_btn(ui, plus_rect, &plus_resp, true);
+    ui.put(slider_rect, theme::precision_slider(slider));
     let minus_resp = ui.interact(
         minus_rect,
         ui.scope_id().with("timeline_zoom_minus"),
         Sense::click(),
     );
-    zoom_btn(ui, minus_rect, &minus_resp, icons::Icon::Minus);
+    zoom_btn(ui, minus_rect, &minus_resp, false);
     if minus_resp.clicked() {
         st.pps = (st.pps * 0.8).max(MIN_PPS);
     }
 }
 
-/// Квадратная кнопка зума со встроенной иконкой.
-fn zoom_btn(ui: &mut Ui, rect: Rect, resp: &egui::Response, icon: icons::Icon) {
-    let bg = if resp.is_pointer_button_down_on() {
-        Palette::SURFACE_PRESSED
-    } else if resp.hovered() {
-        Palette::SURFACE
+/// Both squared targets carry the same optical bar. Only plus adds a second,
+/// perpendicular arm centered on that same intersection.
+fn zoom_btn(ui: &mut Ui, rect: Rect, resp: &egui::Response, plus: bool) {
+    let label = if plus {
+        icons::Icon::Plus
     } else {
-        Color32::TRANSPARENT
-    };
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+        icons::Icon::Minus
     }
-    icon.paint(
-        ui.painter(),
-        rect.shrink2(Vec2::splat(7.0)),
-        Palette::TEXT_DIM,
-    );
+    .label();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let ink = theme::paint_control(ui, rect, resp, Control::Quiet, true);
+    let center = rect.center();
+    if plus {
+        ui.painter()
+            .rect_filled(Rect::from_center_size(center, Vec2::new(1.6, 12.)), 0, ink);
+    }
+    ui.painter()
+        .rect_filled(Rect::from_center_size(center, Vec2::new(12., 1.6)), 0, ink);
 }
 
 fn magnet_toggle(ui: &mut Ui, st: &mut UiState) {
@@ -220,9 +358,9 @@ fn ruler_row(ui: &mut Ui, st: &mut UiState) {
     ui.painter().text(
         Pos2::new(header.left() + 8.0, header.center().y),
         Align2::LEFT_CENTER,
-        "Время",
-        TextStyle::Button.resolve(ui.style()),
-        Palette::TEXT_FAINT,
+        "ДОРОЖКИ",
+        theme::medium(10.),
+        Palette::TEXT_DIM,
     );
 
     // Шкала начинается строго правее колонки заголовков.
@@ -271,7 +409,7 @@ fn ruler_row(ui: &mut Ui, st: &mut UiState) {
             Pos2::new(x + 7.0, rect.top() + 4.0),
             Align2::LEFT_TOP,
             time_label(t, step),
-            TextStyle::Small.resolve(ui.style()),
+            theme::numbers(12.),
             Palette::TEXT_FAINT,
         );
         t += step;
@@ -350,7 +488,10 @@ fn tracks_and_interactions(ui: &mut Ui, st: &mut UiState) -> Option<TimelineDrop
     let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
     let painter = ui.painter_at(area);
     painter.rect_filled(area, CornerRadius::same(0), Palette::BG);
-    let tracks_area = area.with_max_y(area.bottom() - SCROLLBAR_HEIGHT);
+    let tracks_area = area
+        .with_max_y(area.bottom() - SCROLLBAR_HEIGHT)
+        .with_max_x(area.right() - 11.0);
+    let rows_painter = painter.with_clip_rect(tracks_area);
 
     let lanes_rect = Rect::from_min_max(
         Pos2::new(tracks_area.left() + HEADER_W, tracks_area.top()),
@@ -368,26 +509,20 @@ fn tracks_and_interactions(ui: &mut Ui, st: &mut UiState) -> Option<TimelineDrop
     });
     let mut destination = None;
 
-    // Снимок данных дорожек: рисуем по копии, но ст mutating UI-состояние.
-    let snapshot: Vec<(
-        freecut_core::Id,
-        TrackKind,
-        String,
-        bool,
-        Vec<freecut_core::Clip>,
-    )> = st
+    // Сначала только заголовки; клипы копируются лишь у видимых строк.
+    let snapshot: Vec<_> = st
         .doc
         .timeline
         .tracks
         .iter()
-        .map(|t| (t.id, t.kind, t.name.clone(), t.muted, t.clips.clone()))
+        .map(|t| (t.id, t.kind, t.name.clone(), t.muted))
         .collect();
 
-    let mut y = area.top();
-    let is_empty = snapshot.is_empty();
+    let text_rows: Vec<_> = st.doc.timeline.text_tracks.iter().map(|t| t.id).collect();
+    let is_empty = snapshot.is_empty() && text_rows.is_empty();
     let requested_height: f32 = snapshot
         .iter()
-        .map(|(_, kind, _, _, _)| match kind {
+        .map(|(_, kind, _, _)| match kind {
             TrackKind::Video => st.video_row_h,
             TrackKind::Audio => st.audio_row_h,
         })
@@ -399,94 +534,117 @@ fn tracks_and_interactions(ui: &mut Ui, st: &mut UiState) -> Option<TimelineDrop
         .windows(2)
         .filter(|pair| pair[0].kind == TrackKind::Video && pair[1].video_sound)
         .count();
-    let gaps = ROW_GAP * (snapshot.len() - joined) as f32;
-    let height_scale = ((tracks_area.height() - gaps) / requested_height).clamp(0.0, 1.0);
-    for (row_index, (track_id, kind, name, muted, clips)) in snapshot.into_iter().enumerate() {
-        let row_h = match kind {
-            TrackKind::Video => st.video_row_h,
-            TrackKind::Audio => st.audio_row_h,
-        } * height_scale;
-        if y + row_h > tracks_area.bottom() {
-            break;
-        }
-        let row_rect = Rect::from_min_max(
-            Pos2::new(area.left(), y),
-            Pos2::new(area.right(), y + row_h),
-        );
-        if let Some(pos) = drop_pos
-            && row_rect.contains(pos)
-        {
-            destination = Some(TimelineDrop {
-                track_id,
-                time: x_to_time(st.pps, st.scroll, lanes_rect.left(), pos.x).max(0.0),
-            });
-        }
-        track_row(
-            painter.clone(),
-            row_rect,
-            lanes_rect,
-            track_id,
-            kind,
-            name,
-            muted,
-            &clips,
-            st,
-            ui,
-        );
-        y += row_h;
-        let joined_next = st
-            .doc
-            .timeline
-            .tracks
-            .get(row_index + 1)
-            .is_some_and(|next| kind == TrackKind::Video && next.video_sound);
-        if joined_next {
-            continue;
-        }
-
-        // Разделитель между строками: тяни, чтобы менять высоту дорожки.
-        let divider_rect = Rect::from_min_max(
-            Pos2::new(area.left(), y),
-            Pos2::new(area.right(), y + ROW_GAP),
-        );
-        let resp = ui.interact(
-            divider_rect,
-            ui.scope_id().with(("row_divider", track_id)),
-            Sense::drag(),
-        );
-        let active = resp.hovered() || resp.dragged();
-        painter.line_segment(
-            [
-                Pos2::new(divider_rect.left() + 4.0, divider_rect.center().y),
-                Pos2::new(divider_rect.right() - 4.0, divider_rect.center().y),
-            ],
-            Stroke::new(
-                if active { 2.0 } else { 0.0 },
-                if active {
-                    Palette::ACCENT
-                } else {
-                    Color32::TRANSPARENT
-                },
-            ),
-        );
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-        }
-        if resp.dragged() {
-            match kind {
-                TrackKind::Video => {
-                    st.video_row_h = (st.video_row_h + resp.drag_delta().y).clamp(40.0, 240.0);
-                }
-                TrackKind::Audio => {
-                    st.audio_row_h = (st.audio_row_h + resp.drag_delta().y).clamp(28.0, 240.0);
-                }
+    let gaps = ROW_GAP * (snapshot.len() - joined) as f32 + 28.0 * text_rows.len() as f32;
+    st.tracks_scroll_max = (requested_height + gaps - tracks_area.height()).max(0.0);
+    st.tracks_scroll = st.tracks_scroll.clamp(0.0, st.tracks_scroll_max);
+    let mut y = tracks_area.top() - st.tracks_scroll;
+    ui.scope(|ui| {
+        ui.set_clip_rect(ui.clip_rect().intersect(tracks_area));
+        for id in text_rows {
+            let row = Rect::from_min_size(
+                egui::pos2(tracks_area.left(), y),
+                Vec2::new(tracks_area.width(), 25.0),
+            );
+            if row.intersects(tracks_area) {
+                text_row(ui, &rows_painter, row, lanes_rect, id, st);
             }
-        } else if resp.hovered() {
-            resp.on_hover_text("Тяни, чтобы изменить высоту дорожки");
+            y += 28.0;
         }
+        for (row_index, (track_id, kind, name, muted)) in snapshot.into_iter().enumerate() {
+            let row_h = match kind {
+                TrackKind::Video => st.video_row_h,
+                TrackKind::Audio => st.audio_row_h,
+            };
+            if y > tracks_area.bottom() {
+                break;
+            }
+            let row_rect = Rect::from_min_max(
+                Pos2::new(area.left(), y),
+                Pos2::new(tracks_area.right(), y + row_h),
+            );
+            if let Some(pos) = drop_pos
+                && row_rect.contains(pos)
+            {
+                destination = Some(TimelineDrop {
+                    track_id,
+                    time: x_to_time(st.pps, st.scroll, lanes_rect.left(), pos.x).max(0.0),
+                });
+            }
+            if row_rect.intersects(tracks_area) {
+                let clips = st
+                    .doc
+                    .timeline
+                    .track_index(track_id)
+                    .map(|i| st.doc.timeline.tracks[i].clips.clone())
+                    .unwrap_or_default();
+                track_row(
+                    rows_painter.clone(),
+                    row_rect,
+                    lanes_rect,
+                    track_id,
+                    kind,
+                    name,
+                    muted,
+                    &clips,
+                    st,
+                    ui,
+                );
+            }
+            y += row_h;
+            let joined_next = st
+                .doc
+                .timeline
+                .tracks
+                .get(row_index + 1)
+                .is_some_and(|next| kind == TrackKind::Video && next.video_sound);
+            if joined_next {
+                continue;
+            }
 
-        y += ROW_GAP;
-    }
+            // Разделитель между строками: тяни, чтобы менять высоту дорожки.
+            let divider_rect = Rect::from_min_max(
+                Pos2::new(area.left(), y),
+                Pos2::new(area.right(), y + ROW_GAP),
+            );
+            let resp = ui.interact(
+                divider_rect,
+                ui.scope_id().with(("row_divider", track_id)),
+                Sense::drag(),
+            );
+            let active = resp.hovered() || resp.dragged();
+            rows_painter.line_segment(
+                [
+                    Pos2::new(divider_rect.left() + 4.0, divider_rect.center().y),
+                    Pos2::new(divider_rect.right() - 4.0, divider_rect.center().y),
+                ],
+                Stroke::new(
+                    if active { 2.0 } else { 0.0 },
+                    if active {
+                        Palette::ACCENT
+                    } else {
+                        Color32::TRANSPARENT
+                    },
+                ),
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if resp.dragged() {
+                match kind {
+                    TrackKind::Video => {
+                        st.video_row_h = (st.video_row_h + resp.drag_delta().y).clamp(40.0, 240.0);
+                    }
+                    TrackKind::Audio => {
+                        st.audio_row_h = (st.audio_row_h + resp.drag_delta().y).clamp(28.0, 240.0);
+                    }
+                }
+            } else if resp.hovered() {
+                resp.on_hover_text("Тяни, чтобы изменить высоту дорожки");
+            }
+
+            y += ROW_GAP;
+        }
+    });
 
     if is_empty {
         painter.text(
@@ -499,8 +657,183 @@ fn tracks_and_interactions(ui: &mut Ui, st: &mut UiState) -> Option<TimelineDrop
     }
 
     draw_playhead(&painter, tracks_area, lanes_rect, st);
+    vertical_scrollbar(ui, &painter, tracks_area, st);
     h_scrollbar(ui, &painter, area, st);
     destination
+}
+
+fn dots_menu(ui: &mut Ui, rect: Rect) -> egui::Response {
+    let response = ui.put(rect, egui::Button::new("   ").frame(false));
+    icons::paint_button(ui, rect, &response, icons::Icon::More, Control::Quiet, true);
+    response
+}
+
+fn text_row(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    lanes: Rect,
+    id: freecut_core::Id,
+    st: &mut UiState,
+) {
+    let Some(i) = st.doc.timeline.text_track_index(id) else {
+        return;
+    };
+    let row = st.doc.timeline.text_tracks[i].clone();
+    let lane = Rect::from_min_max(egui::pos2(lanes.left(), rect.top()), rect.right_bottom());
+    let head = Rect::from_min_max(
+        egui::pos2(rect.left() + 8.0, rect.top()),
+        egui::pos2(lanes.left() - 4.0, rect.bottom()),
+    );
+    painter.rect_filled(head, 5, Palette::PANEL_UPPER);
+    painter.rect_filled(lane, 5, alpha(Palette::ACCENT, 18));
+    draw_grid(painter, lane, st.pps, st.scroll);
+    let status = if row.locked {
+        "Замок"
+    } else if row.hidden {
+        "Скрыта"
+    } else {
+        ""
+    };
+    let name_text = if status.is_empty() {
+        row.name.as_str()
+    } else {
+        status
+    };
+    painter
+        .with_clip_rect(head.with_max_x(head.right() - 20.0))
+        .text(
+            egui::pos2(head.left() + 5.0, head.center().y),
+            Align2::LEFT_CENTER,
+            name_text,
+            TextStyle::Small.resolve(ui.style()),
+            if st.text.track == Some(id) {
+                Palette::ACCENT
+            } else {
+                Palette::TEXT_DIM
+            },
+        );
+    let opts = Rect::from_center_size(
+        egui::pos2(head.right() - 10.0, head.center().y),
+        Vec2::new(19.0, 20.0),
+    );
+    let menu = dots_menu(ui, opts).on_hover_text(row.name);
+    egui::Popup::menu(&menu).show(|ui| {
+        crate::text_ui::row_options(ui, st, id);
+        if !row.cues.is_empty() {
+            ui.separator();
+            ui.label("Титры дорожки");
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for c in &row.cues {
+                        let short = c
+                            .text
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(36)
+                            .collect::<String>();
+                        if ui
+                            .selectable_label(
+                                st.text.selected == Some(c.id),
+                                format!("{}  {short}", freecut_core::srt::format_time(c.start_ms)),
+                            )
+                            .clicked()
+                        {
+                            st.select_cue(c.id, true);
+                            ui.close();
+                        }
+                    }
+                });
+        }
+    });
+    let whitespace = ui.interact(lane, ui.scope_id().with(("text_lane", id)), Sense::click());
+    if whitespace.clicked() {
+        st.clear_selection();
+        st.text.track = Some(id);
+    }
+    let mut occupied = [0_u64; 2];
+    let mut cues = row.cues;
+    cues.sort_by_key(|c| c.start_ms);
+    for cue in cues {
+        let slot = if cue.start_ms >= occupied[0] { 0 } else { 1 };
+        occupied[slot] = occupied[slot].max(cue.end_ms);
+        let x = time_to_x(st.pps, st.scroll, lane.left(), cue.start_ms as f64 / 1000.0);
+        let end = time_to_x(st.pps, st.scroll, lane.left(), cue.end_ms as f64 / 1000.0);
+        let y = rect.top() + 1.0 + slot as f32 * 12.0;
+        let bounds = Rect::from_min_max(egui::pos2(x, y), egui::pos2(end.max(x + 3.0), y + 11.5))
+            .intersect(lane);
+        if !bounds.is_positive() {
+            continue;
+        }
+        let selected = st.text.selected == Some(cue.id);
+        let response = ui.interact(
+            bounds,
+            ui.scope_id().with(("caption", cue.id)),
+            if row.locked || st.has_text_draft(cue.id) {
+                Sense::click()
+            } else {
+                Sense::click_and_drag()
+            },
+        );
+        let moved = response.dragged() || response.drag_stopped();
+        let delta_ms = (f64::from(response.drag_delta().x) / st.pps * 1000.0).round() as i64;
+        if response.clicked() {
+            st.select_cue(cue.id, true);
+        }
+        if response.drag_started() {
+            st.select_cue(cue.id, false);
+        }
+        let start = cue
+            .start_ms
+            .saturating_add_signed(delta_ms)
+            .min(freecut_core::captions::MAX_CUE_MS - (cue.end_ms - cue.start_ms));
+        if response.drag_stopped() && start != cue.start_ms {
+            let mut cue = cue.clone();
+            cue.end_ms = start + (cue.end_ms - cue.start_ms);
+            cue.start_ms = start;
+            let _ = st.edit_text(|t| t.set_cue(cue));
+        }
+        let fill = if row.hidden {
+            alpha(Palette::TEXT_DIM, 50)
+        } else if selected || response.hovered() {
+            alpha(Palette::ACCENT, 130)
+        } else {
+            alpha(Palette::ACCENT, 71)
+        };
+        painter.rect_filled(bounds, 3, fill);
+        if response.has_focus() || selected {
+            painter.rect_stroke(
+                bounds,
+                3,
+                Stroke::new(1.0, Palette::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if moved {
+            let ghost = bounds
+                .translate(Vec2::new(response.drag_delta().x, 0.0))
+                .intersect(lane);
+            painter.rect_filled(ghost, 3, alpha(Palette::ACCENT, 80));
+        }
+        if bounds.width() > 18.0 {
+            painter.with_clip_rect(bounds.shrink(1.0)).text(
+                egui::pos2(bounds.left() + 3.0, bounds.center().y),
+                Align2::LEFT_CENTER,
+                cue.text.lines().next().unwrap_or(""),
+                egui::FontId::proportional(10.0),
+                Palette::TEXT,
+            );
+        }
+        response.on_hover_text(format!(
+            "{} – {}\n{}",
+            freecut_core::srt::format_time(cue.start_ms),
+            freecut_core::srt::format_time(cue.end_ms),
+            cue.text
+        ));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -518,6 +851,12 @@ fn track_row(
 ) {
     let tracks = &st.doc.timeline.tracks;
     let position = tracks.iter().position(|track| track.id == track_id);
+
+    let (hidden, locked, automatic) = position.map_or((false, false, false), |i| {
+        let row = &tracks[i];
+        (row.hidden, row.locked, row.video_sound)
+    });
+
     let joined_above = position.is_some_and(|index| {
         tracks[index].video_sound && index > 0 && tracks[index - 1].kind == TrackKind::Video
     });
@@ -562,21 +901,47 @@ fn track_row(
     } else {
         icons::Icon::MusicNote
     };
-    icon.paint(
-        &painter,
-        Rect::from_center_size(
-            Pos2::new(header_rect.left() + 12.0, header_rect.top() + 15.0),
-            Vec2::splat(14.0),
+    if !hidden && !locked && !automatic {
+        icon.paint(
+            &painter,
+            Rect::from_center_size(
+                Pos2::new(header_rect.left() + 34.0, header_rect.bottom() - 11.0),
+                Vec2::splat(14.0),
+            ),
+            icons_color(muted),
+        );
+    }
+    let marker = if kind == TrackKind::Video {
+        Palette::VIDEO_CLIP_SOFT
+    } else {
+        Palette::AUDIO_WAVE
+    };
+    painter.rect_filled(
+        Rect::from_min_size(
+            header_rect.min + Vec2::new(0., 3.),
+            Vec2::new(3., header_rect.height() - 6.),
         ),
-        icons_color(muted),
+        1,
+        marker,
     );
-    painter.text(
-        Pos2::new(header_rect.left() + 24.0, header_rect.top() + 15.0),
-        Align2::LEFT_CENTER,
-        name,
-        TextStyle::Button.resolve(ui.style()),
+    let at = Pos2::new(header_rect.left() + 7., header_rect.top() + 10.);
+    let width = (header_rect.right() - 3. - at.x).max(0.);
+    theme::paint_elided(
+        &painter,
+        at,
+        &name,
+        theme::medium(13.),
         Palette::TEXT_DIM,
+        width,
+        false,
     );
+    let title_hit = Rect::from_min_size(at - Vec2::new(0., 8.), Vec2::new(width, 16.));
+    ui.interact(
+        title_hit,
+        ui.scope_id().with(("track_name_hover", track_id)),
+        Sense::hover(),
+    )
+    .on_hover_text(&name);
 
     // Кнопка mute: внизу заголовка.
     let mute_rect = Rect::from_center_size(
@@ -593,14 +958,17 @@ fn track_row(
     } else {
         icons::Icon::Volume
     };
-    mute_icon.paint(
-        &painter,
-        mute_rect.shrink2(Vec2::splat(2.0)),
+    icons::paint_button(
+        ui,
+        mute_rect,
+        &mute_resp,
+        mute_icon,
         if muted {
-            Palette::TEXT_FAINT
+            Control::Selected
         } else {
-            Palette::TEXT_DIM
+            Control::Quiet
         },
+        true,
     );
     if mute_resp.clicked() {
         st.toggle_track_mute(track_id);
@@ -610,6 +978,112 @@ fn track_row(
     } else {
         "Заглушить дорожку"
     });
+
+    let options = Rect::from_center_size(
+        Pos2::new(header_rect.right() - 12.0, header_rect.bottom() - 11.0),
+        Vec2::new(19.0, 19.0),
+    );
+    let response = dots_menu(ui, options).on_hover_text(if automatic {
+        "Связанный звук с видеодорожек"
+    } else {
+        "Управление дорожкой"
+    });
+    egui::Popup::menu(&response).show(|ui| {
+        ui.label(crate::theme::section_title(if automatic {
+            "Связанный звук"
+        } else {
+            "Дорожка"
+        }));
+        if kind == TrackKind::Video
+            && ui
+                .selectable_label(
+                    hidden,
+                    if hidden {
+                        "Показать видео"
+                    } else {
+                        "Скрыть видео"
+                    },
+                )
+                .clicked()
+        {
+            st.toggle_track_visibility(track_id);
+            ui.close();
+        }
+        if ui
+            .selectable_label(
+                locked,
+                if locked {
+                    "Разблокировать монтаж"
+                } else {
+                    "Заблокировать монтаж"
+                },
+            )
+            .clicked()
+        {
+            st.toggle_track_lock(track_id);
+            ui.close();
+        }
+        if ui
+            .add_enabled(!locked, egui::Button::new("Переименовать"))
+            .clicked()
+        {
+            st.rename_track_buffer = Some((track_id, name.clone()));
+            ui.close();
+        }
+        if !automatic {
+            ui.separator();
+            for (up, label) in [(true, "Выше"), (false, "Ниже")] {
+                if ui.add_enabled(!locked, egui::Button::new(label)).clicked() {
+                    st.reorder_track(track_id, up);
+                    ui.close();
+                }
+            }
+            if ui
+                .add_enabled(
+                    !locked,
+                    egui::Button::new(
+                        egui::RichText::new("Удалить дорожку").color(Palette::DANGER),
+                    ),
+                )
+                .clicked()
+            {
+                st.remove_track(track_id, false);
+                ui.close();
+            }
+        }
+    });
+    for (i, icon) in [
+        hidden.then_some(icons::Icon::EyeOff),
+        locked.then_some(icons::Icon::Lock),
+        automatic.then_some(icons::Icon::Link),
+    ]
+    .into_iter()
+    .flatten()
+    .enumerate()
+    {
+        let r = Rect::from_center_size(
+            Pos2::new(
+                header_rect.left() + 27. + i as f32 * 13.,
+                header_rect.bottom() - 11.,
+            ),
+            Vec2::splat(12.),
+        );
+        icon.paint(
+            &painter,
+            r,
+            if locked {
+                Palette::WARNING
+            } else {
+                Palette::TEXT_DIM
+            },
+        );
+        ui.interact(
+            r,
+            ui.scope_id().with(("track_state", track_id, i)),
+            Sense::hover(),
+        )
+        .on_hover_text(icon.label());
+    }
 
     // Зона дорожки в целом: клик по пустому месту снимает выделение.
     // Регистрируется до клипов, чтобы клипы лежали «выше» и ловили клик первыми.
@@ -629,7 +1103,7 @@ fn track_row(
                 .timeline
                 .tracks
                 .iter()
-                .any(|track| track.id == track_id && track.video_sound)
+                .any(|track| track.id == track_id && (track.video_sound || track.locked))
         })
         .filter(|p| p.is_audio == (kind == TrackKind::Audio))
         .map(|p| p.asset_id);
@@ -723,17 +1197,20 @@ fn track_row(
         thumb_painter.rect_filled(paint_rect, CornerRadius::same(5), fill);
 
         // Кадр-миниатюра слева наполном-высоте клипа, без искажений (обложка).
-        let mut strip_w = 0.0_f32;
+        let label_h = if clip_rect.height() >= 26. { 17. } else { 0. };
         if kind == TrackKind::Video
             && let Some(tex) = st.thumbs.get(&clip.asset_id)
         {
             let size = tex.size_vec2();
             if size.x > 0.0 && size.y > 0.0 {
-                let h = clip_rect.height();
-                strip_w = (h * size.x / size.y).min(full_clip_rect.width());
+                let h = (clip_rect.height() - label_h).max(1.);
+                let strip_w = (h * size.x / size.y).min(full_clip_rect.width());
                 let strip = Rect::from_min_max(
                     full_clip_rect.min,
-                    Pos2::new(full_clip_rect.left() + strip_w, full_clip_rect.max.y),
+                    Pos2::new(
+                        full_clip_rect.left() + strip_w,
+                        full_clip_rect.bottom() - label_h,
+                    ),
                 );
                 thumb_painter.image(
                     tex.id(),
@@ -770,6 +1247,9 @@ fn track_row(
         }
 
         let selected = st.is_selected(clip.id);
+        if selected {
+            paint_keyframes(&painter, clip, clip_rect, lanes_rect.left(), pps, scroll);
+        }
         let hovered = ui
             .ctx()
             .pointer_hover_pos()
@@ -781,7 +1261,7 @@ fn track_row(
         let body = ui.interact(
             clip_rect,
             ui.scope_id().with(("timeline_clip", clip.id)),
-            if linked {
+            if linked || locked {
                 Sense::click()
             } else {
                 Sense::click_and_drag()
@@ -862,7 +1342,7 @@ fn track_row(
             (TrimSide::Left, CursorIcon::ResizeWest),
             (TrimSide::Right, CursorIcon::ResizeEast),
         ] {
-            if linked {
+            if linked || locked {
                 break;
             }
             let trimming = st
@@ -984,16 +1464,36 @@ fn track_row(
             );
         }
 
-        // Имя ассета: правее миниатюры, компактно, не перекрывает картинку.
-        let name_x = (full_clip_rect.left() + strip_w + 6.0).max(clip_rect.left() + 6.0);
-        if !asset_name.is_empty() && clip_rect.right() - name_x > 56.0 {
-            thumb_painter.text(
-                Pos2::new(name_x, clip_rect.bottom() - 10.0),
-                Align2::LEFT_CENTER,
-                asset_name.as_str(),
-                TextStyle::Small.resolve(ui.style()),
-                alpha(Color32::WHITE, 220),
+        // A dedicated caption rail keeps video frames and audio waveform readable, even for short clips.
+        if !asset_name.is_empty() && clip_rect.width() > 19. && label_h > 0. {
+            let band = Rect::from_min_max(
+                Pos2::new(clip_rect.left() + 2., clip_rect.bottom() - label_h),
+                clip_rect.max - Vec2::splat(2.),
             );
+            if band.is_positive() {
+                let col = if selected {
+                    Palette::ACCENT
+                } else if kind == TrackKind::Audio {
+                    Palette::AUDIO_CLIP
+                } else {
+                    Palette::VIDEO_CLIP
+                };
+                let ink = if selected {
+                    Palette::ACCENT_TEXT
+                } else {
+                    Palette::TEXT
+                };
+                thumb_painter.rect_filled(band, 1, col);
+                theme::paint_elided(
+                    &thumb_painter,
+                    Pos2::new(band.left() + 4., band.center().y),
+                    &asset_name,
+                    theme::medium(11.),
+                    ink,
+                    (band.width() - 8.).max(0.),
+                    true,
+                );
+            }
         }
     }
 
@@ -1004,6 +1504,45 @@ fn track_row(
 
 /// Применить перетаскивание края клипа (тримминг): меняет track_start/source_in
 /// или source_duration с ограничениями по границам ассета и привязкой к плейхеду.
+fn paint_keyframes(
+    painter: &egui::Painter,
+    clip: &freecut_core::Clip,
+    rect: Rect,
+    lane_left: f32,
+    pps: f64,
+    scroll: f64,
+) {
+    use freecut_core::animation::Property;
+    let painter = painter.with_clip_rect(rect);
+    for (i, p) in Property::ALL.into_iter().enumerate() {
+        let y = (rect.top() + 7.0 + i as f32 * 5.0).min(rect.bottom() - 4.0);
+        let color = if p == Property::Volume {
+            Palette::AUDIO_CLIP
+        } else {
+            Palette::ACCENT
+        };
+        let mut prior = f32::NEG_INFINITY;
+        for key in clip.animation.curve(p).keys() {
+            let t =
+                clip.track_start + (key.source_ms as f64 / 1000.0 - clip.source_in) / clip.speed;
+            if t < clip.track_start - 1e-9 || t >= clip.end() {
+                continue;
+            }
+            let x = time_to_x(pps, scroll, lane_left, t);
+            if x < rect.left() || x > rect.right() || x - prior < 3.5 {
+                continue;
+            }
+            prior = x;
+            painter.add(crate::key_ui::diamond(
+                egui::pos2(x, y),
+                2.7,
+                color,
+                Stroke::new(0.7, Palette::BG_DEEP),
+            ));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_trim(
     st: &mut UiState,
@@ -1123,9 +1662,10 @@ fn wheel_scroll_and_zoom(ui: &mut Ui, rect: Rect, st: &mut UiState) {
     let lanes_left = rect.left() + HEADER_W;
     // Важно: при Ctrl egui зануляет smooth_scroll_delta и отдаёт зум
     // мультипликатором через zoom_delta() (см. egui 0.37 input_state/mod.rs).
-    let (ctrl, zoom, dy, dx, pointer_in) = ui.ctx().input(|i| {
+    let (ctrl, shift, zoom, dy, dx, pointer_in) = ui.ctx().input(|i| {
         (
             i.modifiers.ctrl,
+            i.modifiers.shift,
             i.zoom_delta(),
             i.smooth_scroll_delta.y,
             i.smooth_scroll_delta.x,
@@ -1147,6 +1687,8 @@ fn wheel_scroll_and_zoom(ui: &mut Ui, rect: Rect, st: &mut UiState) {
             st.pps = (st.pps * factor).clamp(MIN_PPS, MAX_PPS);
             st.scroll = (t - (anchor_x - lanes_left) as f64 / st.pps).max(0.0);
         }
+    } else if !shift && dx.abs() <= 0.5 && st.tracks_scroll_max > 0.0 {
+        st.tracks_scroll = (st.tracks_scroll - dy).clamp(0.0, st.tracks_scroll_max);
     } else if dy.abs() > 0.5 || dx.abs() > 0.5 {
         let delta = if dx.abs() > 0.5 { dx } else { dy };
         st.scroll -= f64::from(delta) / st.pps;
@@ -1174,6 +1716,44 @@ fn draw_playhead(painter: &egui::Painter, area: Rect, lanes_rect: Rect, st: &mut
 
 fn max_timeline_scroll(st: &UiState, lane_width: f32) -> f64 {
     (st.duration().max(st.playhead) + 30.0 - f64::from(lane_width.max(0.0)) / st.pps).max(0.0)
+}
+
+fn vertical_scrollbar(ui: &mut Ui, painter: &egui::Painter, clip: Rect, st: &mut UiState) {
+    if st.tracks_scroll_max <= 0.0 || clip.height() < 25.0 {
+        return;
+    }
+    let rail = Rect::from_min_max(
+        Pos2::new(clip.right() + 2.0, clip.top() + 1.0),
+        Pos2::new(clip.right() + 10.0, clip.bottom() - 1.0),
+    );
+    let thumb_h = (rail.height() * clip.height() / (clip.height() + st.tracks_scroll_max))
+        .clamp(20.0, rail.height());
+    let travel = rail.height() - thumb_h;
+    let control = ui.interact(
+        rail,
+        ui.scope_id().with("timeline_vertical_scroll"),
+        Sense::click_and_drag(),
+    );
+    if travel > 0.0
+        && (control.clicked() || control.dragged())
+        && let Some(p) = control.interact_pointer_pos()
+    {
+        st.tracks_scroll =
+            ((p.y - rail.top() - thumb_h * 0.5) / travel).clamp(0.0, 1.0) * st.tracks_scroll_max;
+    }
+    let y = rail.top() + st.tracks_scroll / st.tracks_scroll_max * travel;
+    let thumb = Rect::from_min_size(Pos2::new(rail.left(), y), Vec2::new(rail.width(), thumb_h));
+    painter.rect_filled(rail, 4, Palette::BG_DEEP);
+    painter.rect_filled(
+        thumb,
+        4,
+        if control.hovered() || control.dragged() {
+            Palette::ACCENT
+        } else {
+            Palette::STROKE_SOFT
+        },
+    );
+    control.on_hover_text("Прокрутить дорожки. Shift+колесо прокручивает время.");
 }
 
 fn h_scrollbar(ui: &mut Ui, painter: &egui::Painter, area: Rect, st: &mut UiState) {

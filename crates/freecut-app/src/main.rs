@@ -1,11 +1,15 @@
 //! Точка входа FlowCut: одно окно, сразу в редактор.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")] // без консоли
 
+const PRODUCT_NAME: &str = "FlowCut Studio R12-C";
+// Keep the original persistence namespace while updating the visible window title.
+const NATIVE_APP_ID: &str = "FlowCut Studio R10 Visual";
+
 fn main() -> eframe::Result {
     install_tracing();
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_title("FlowCut")
+        .with_title(PRODUCT_NAME)
         .with_maximized(true)
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([1024.0, 640.0]);
@@ -22,7 +26,7 @@ fn main() -> eframe::Result {
 
     tracing::info!("окно FlowCut запускается (wgpu)");
     eframe::run_native(
-        "FlowCut",
+        NATIVE_APP_ID,
         options,
         Box::new(|cc| Ok(Box::new(freecut_ui::FlowCutApp::new(cc)))),
     )

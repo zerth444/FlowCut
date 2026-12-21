@@ -2,7 +2,13 @@
 //! дорожки в превью (cpal).
 
 pub mod error;
+pub mod mixer;
 pub mod player;
 
 pub use error::{Error, Result};
-pub use player::{AudioPlayer, SpawnSource};
+pub mod transport;
+pub use player::AudioPlayer;
+pub use transport::{Consumer, SourceRequest, State, Transport};
+
+#[cfg(test)]
+mod integration_tests;

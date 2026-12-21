@@ -14,6 +14,7 @@ pub struct MediaInfo {
     pub fps: f64,
     pub has_video: bool,
     pub has_audio: bool,
+    pub transfer: freecut_core::TransferTag,
 }
 
 /// Скрыть консольное окно подпроцесса на Windows (`CREATE_NO_WINDOW`):
@@ -97,6 +98,22 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
     parse_probe_json(&json, path)
 }
 
+/// Header-only, bounded relink inspection; no preview or proxy is made.
+pub fn probe_for_relink(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<MediaInfo> {
+    let tool = find_tool("ffprobe").ok_or(Error::ToolchainMissing)?;
+    let mut cmd = Command::new(tool);
+    cmd.args(["-v","error","-protocol_whitelist","file","-show_entries",
+        "format=duration:stream=codec_type,width,height,avg_frame_rate,r_frame_rate,duration,color_transfer:stream_disposition=attached_pic:stream_side_data=rotation",
+        "-of","json"]).arg(path);
+    let bytes = crate::bounded::capture(
+        &mut cmd,
+        512 * 1024,
+        std::time::Duration::from_secs(4),
+        cancel,
+    )?;
+    let value = serde_json::from_slice(&bytes).map_err(|e| Error::Parse(e.to_string()))?;
+    parse_probe_json(&value, path)
+}
 fn parse_probe_json(json: &serde_json::Value, path: &Path) -> Result<MediaInfo> {
     let streams = json
         .get("streams")
@@ -114,6 +131,9 @@ fn parse_probe_json(json: &serde_json::Value, path: &Path) -> Result<MediaInfo> 
             {
                 info.has_video = true;
                 if info.width == 0 {
+                    info.transfer = freecut_core::TransferTag::from_ffmpeg(
+                        stream["color_transfer"].as_str().unwrap_or(""),
+                    );
                     info.width = stream
                         .get("width")
                         .and_then(serde_json::Value::as_u64)
@@ -176,6 +196,32 @@ fn parse_rate(text: &str) -> Option<f64> {
     let den: f64 = den.trim().parse().ok()?;
     let rate = num / den;
     (den > 0.0 && rate.is_finite() && rate > 0.0).then_some(rate)
+}
+
+/// Bounded header-only check when a clip from an older project is selected.
+pub fn transfer_tag(
+    path: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<freecut_core::TransferTag> {
+    let probe = find_tool("ffprobe").ok_or(Error::ToolchainMissing)?;
+    let mut cmd = Command::new(probe);
+    cmd.args([
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-select_streams",
+        "V:0",
+        "-show_entries",
+        "stream=color_transfer",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+    ])
+    .arg(path);
+    let raw = crate::bounded::capture(&mut cmd, 1024, std::time::Duration::from_secs(3), cancel)?;
+    Ok(freecut_core::TransferTag::from_ffmpeg(
+        std::str::from_utf8(&raw).unwrap_or("").trim(),
+    ))
 }
 
 /// Найти локальный инструмент рядом с редактором, в настроенной папке или PATH.

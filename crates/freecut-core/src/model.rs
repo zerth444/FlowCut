@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 /// Версия схемы проекта. Увеличивается при несовместимых изменениях модели.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// Идентификатор сущности в проекте.
 pub type Id = Uuid;
@@ -34,6 +34,28 @@ pub enum AssetKind {
     Image,
 }
 
+/// Only explicit media transfer tags, not a color-management policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferTag {
+    #[default]
+    Unspecified,
+    Pq,
+    Hlg,
+}
+impl TransferTag {
+    pub fn from_ffmpeg(s: &str) -> Self {
+        match s {
+            "smpte2084" => Self::Pq,
+            "arib-std-b67" => Self::Hlg,
+            _ => Self::Unspecified,
+        }
+    }
+    pub fn is_unspecified(&self) -> bool {
+        *self == Self::Unspecified
+    }
+}
+
 /// Файл-источник, импортированный в медиатеку.
 ///
 /// `path` хранится как есть: при относительном пути он трактуется
@@ -52,6 +74,8 @@ pub struct Asset {
     /// Частота кадров источника (0.0 если неизвестна).
     pub fps: f64,
     pub has_audio: bool,
+    #[serde(default, skip_serializing_if = "TransferTag::is_unspecified")]
+    pub transfer: TransferTag,
 }
 
 impl Asset {
@@ -71,6 +95,7 @@ impl Asset {
             height: 0,
             fps: 0.0,
             has_audio: false,
+            transfer: TransferTag::Unspecified,
         }
     }
 
@@ -108,7 +133,11 @@ pub struct Track {
     #[serde(default)]
     pub locked: bool,
     #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
     pub video_sound: bool,
+    #[serde(default, skip_serializing_if = "crate::audio::GainDb::is_unity")]
+    pub audio_gain: crate::audio::GainDb,
     #[serde(default)]
     pub clips: Vec<Clip>,
 }
@@ -122,7 +151,9 @@ impl Track {
             kind,
             muted: false,
             locked: false,
+            hidden: false,
             video_sound: false,
+            audio_gain: crate::audio::GainDb::default(),
             clips: Vec::new(),
         }
     }
@@ -221,6 +252,8 @@ pub struct Filters {
     /// 0.0 (ч/б) ..= 2.0. 1.0 = без изменений.
     #[serde(default = "default_speed")]
     pub saturation: f64,
+    #[serde(default, skip_serializing_if = "crate::color::Grade::is_default")]
+    pub grade: crate::color::Grade,
 }
 
 impl Default for Filters {
@@ -229,6 +262,7 @@ impl Default for Filters {
             brightness: 0.0,
             contrast: 1.0,
             saturation: 1.0,
+            grade: crate::color::Grade::default(),
         }
     }
 }
@@ -236,7 +270,19 @@ impl Default for Filters {
 impl Filters {
     #[must_use]
     pub fn is_default(&self) -> bool {
-        self == &Self::default()
+        self.legacy_neutral() && self.grade.is_neutral()
+    }
+    pub fn legacy_neutral(self) -> bool {
+        self.brightness == 0.0 && self.contrast == 1.0 && self.saturation == 1.0
+    }
+    pub fn validate(self) -> Result<(), crate::color::ColorIssue> {
+        if !(-1.0..=1.0).contains(&self.brightness)
+            || !(0.0..=2.0).contains(&self.contrast)
+            || !(0.0..=2.0).contains(&self.saturation)
+        {
+            return Err(crate::color::ColorIssue::Range);
+        }
+        self.grade.validate()
     }
 }
 
@@ -270,6 +316,12 @@ impl Default for Transition {
 /// Клип: использование ассета (или его части) на дорожке.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Clip {
+    #[serde(default)]
+    pub framing: crate::Framing,
+    #[serde(default)]
+    pub transform: crate::Transform,
+    #[serde(default)]
+    pub animation: crate::animation::Animation,
     pub id: Id,
     /// Идентификатор [`Asset`] из медиатеки.
     pub asset_id: Id,
@@ -279,6 +331,8 @@ pub struct Clip {
     pub audio_detached: bool,
     #[serde(default)]
     pub audio_parent: Option<Id>,
+    #[serde(default)]
+    pub detached_parent: Option<Id>,
     /// Позиция на дорожке, секунды.
     pub track_start: f64,
     /// Входная точка внутри источника, секунды.
@@ -301,6 +355,8 @@ pub struct Clip {
     pub audio_fade: Fade,
     #[serde(default)]
     pub audio_fade_out: Fade,
+    #[serde(default, skip_serializing_if = "crate::audio::GainDb::is_unity")]
+    pub normalize_gain: crate::audio::GainDb,
     #[serde(default)]
     pub filters: Filters,
     /// Переход на выходе клипа (к следующему клипу на дорожке).
@@ -318,9 +374,13 @@ impl Clip {
         Self {
             id: new_id(),
             asset_id,
+            framing: crate::Framing::default(),
+            transform: crate::Transform::default(),
+            animation: crate::animation::Animation::default(),
             separate_audio: false,
             audio_detached: false,
             audio_parent: None,
+            detached_parent: None,
             track_start: 0.0,
             source_in: 0.0,
             source_duration: 0.0,
@@ -331,6 +391,7 @@ impl Clip {
             video_fade_out: Fade::off(),
             audio_fade: Fade::off(),
             audio_fade_out: Fade::off(),
+            normalize_gain: crate::audio::GainDb::default(),
             filters: Filters::default(),
             transition_out: None,
         }
@@ -373,9 +434,15 @@ pub fn fade_gain(input: Fade, output: Fade, duration: f64, local: f64) -> f64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Timeline {
     #[serde(default)]
+    pub canvas: crate::Canvas,
+    #[serde(default)]
     pub magnetic: bool,
+    #[serde(default, skip_serializing_if = "crate::audio::GainDb::is_unity")]
+    pub master_gain: crate::audio::GainDb,
     #[serde(default = "default_tracks")]
     pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub text_tracks: Vec<crate::captions::TextTrack>,
 }
 
 fn default_tracks() -> Vec<Track> {
@@ -388,8 +455,11 @@ fn default_tracks() -> Vec<Track> {
 impl Default for Timeline {
     fn default() -> Self {
         Self {
+            canvas: crate::Canvas::default(),
             magnetic: false,
+            master_gain: crate::audio::GainDb::default(),
             tracks: default_tracks(),
+            text_tracks: Vec::new(),
         }
     }
 }
@@ -401,6 +471,12 @@ impl Timeline {
         self.tracks
             .iter()
             .map(Track::end_time)
+            .chain(
+                self.text_tracks
+                    .iter()
+                    .flat_map(|t| t.cues.iter())
+                    .map(|c| c.end_ms as f64 / 1000.0),
+            )
             .fold(0.0_f64, f64::max)
     }
 

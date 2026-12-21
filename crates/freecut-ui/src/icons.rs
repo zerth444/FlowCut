@@ -3,7 +3,7 @@
 
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 
-use crate::theme::Palette;
+use crate::theme::{self, Control, Palette};
 
 /// Набор иконок.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +28,14 @@ pub enum Icon {
     ChevronDown,
     Fit,
     Split,
+    More,
+    Lock,
+    Unlock,
+    Eye,
+    EyeOff,
+    Export,
+    Link,
+    Alert,
 }
 
 fn p(x: f32, y: f32) -> Pos2 {
@@ -159,40 +167,134 @@ impl Icon {
                     );
                 }
             }
+            Icon::More
+            | Icon::Lock
+            | Icon::Unlock
+            | Icon::Eye
+            | Icon::EyeOff
+            | Icon::Export
+            | Icon::Link
+            | Icon::Alert => {
+                let u = rect.width().min(rect.height()) / 16.;
+                let at = |x: f32, y: f32| p(cx + x * u, ym + y * u);
+                let line = |path: &[(f32, f32)]| {
+                    painter.add(Shape::line(
+                        path.iter().map(|&(x, y)| at(x, y)).collect(),
+                        Stroke::new(1.55 * u, color),
+                    ));
+                };
+                let outline = |a: (f32, f32), b: (f32, f32)| {
+                    painter.rect_stroke(
+                        Rect::from_two_pos(at(a.0, a.1), at(b.0, b.1)),
+                        2.,
+                        Stroke::new(1.4 * u, color),
+                        egui::StrokeKind::Inside,
+                    )
+                };
+                match self {
+                    Icon::More => {
+                        for x in [-4.5, 0., 4.5] {
+                            painter.circle_filled(at(x, 0.), 1.05 * u, color);
+                        }
+                    }
+                    Icon::Lock | Icon::Unlock => {
+                        outline((-5., -0.5), (5., 6.));
+                        if self == Icon::Lock {
+                            line(&[
+                                (-3., 0.),
+                                (-3., -3.6),
+                                (-1.7, -5.6),
+                                (1.7, -5.6),
+                                (3., -3.6),
+                                (3., 0.),
+                            ]);
+                        } else {
+                            line(&[
+                                (-3., 0.),
+                                (-3., -3.6),
+                                (-1.7, -5.6),
+                                (1.7, -5.6),
+                                (3., -3.9),
+                            ]);
+                        }
+                        painter.circle_filled(at(0., 2.4), 0.75 * u, color);
+                    }
+                    Icon::Eye | Icon::EyeOff => {
+                        line(&[
+                            (-7., 0.),
+                            (-4.6, -2.6),
+                            (-2.5, -3.6),
+                            (0., -4.),
+                            (2.5, -3.6),
+                            (4.6, -2.6),
+                            (7., 0.),
+                            (4.6, 2.6),
+                            (2.5, 3.6),
+                            (0., 4.),
+                            (-2.5, 3.6),
+                            (-4.6, 2.6),
+                            (-7., 0.),
+                        ]);
+                        painter.circle_stroke(at(0., 0.), 1.6 * u, Stroke::new(1.3 * u, color));
+                        if self == Icon::EyeOff {
+                            line(&[(-6., 6.), (6., -6.)]);
+                        }
+                    }
+                    Icon::Export => {
+                        line(&[(-5., 1.), (-5., 5.), (5., 5.), (5., 1.)]);
+                        line(&[(0., 2.), (0., -6.)]);
+                        line(&[(-3., -3.), (0., -6.), (3., -3.)]);
+                    }
+                    Icon::Link => {
+                        line(&[
+                            (-1., -3.),
+                            (-3.3, -4.),
+                            (-6., -2.),
+                            (-6., 1.),
+                            (-3.3, 2.5),
+                            (-1., 1.8),
+                        ]);
+                        line(&[
+                            (1., -1.8),
+                            (3.3, -2.5),
+                            (6., -1.),
+                            (6., 2.),
+                            (3.3, 4.),
+                            (1., 3.),
+                        ]);
+                        line(&[(-2.7, 0.8), (2.7, -0.8)]);
+                    }
+                    Icon::Alert => {
+                        line(&[(0., -6.3), (6.6, 5.2), (-6.6, 5.2), (0., -6.3)]);
+                        line(&[(0., -2.), (0., 1.)]);
+                        painter.circle_filled(at(0., 3.2), 0.7 * u, color);
+                    }
+                    _ => {}
+                }
+            }
             Icon::Volume | Icon::VolumeMuted => {
-                let w = rect.width() * 0.42;
-                tri(
-                    painter,
-                    p(x0, ym - rect.height() * 0.18),
-                    p(x0, ym + rect.height() * 0.18),
-                    p(x0 + w, y1),
-                    color,
-                );
-                tri(
-                    painter,
-                    p(x0, ym - rect.height() * 0.18),
-                    p(x0 + w, y1),
-                    p(x0 + w, y0),
-                    color,
-                );
+                let u = rect.width().min(rect.height()) / 16.;
+                let at = |x: f32, y: f32| p(cx + x * u, ym + y * u);
+                let stroke = Stroke::new(1.55 * u, color);
+                painter.add(Shape::line(
+                    vec![
+                        at(-6., -2.1),
+                        at(-3.4, -2.1),
+                        at(0., -5.3),
+                        at(0., 5.3),
+                        at(-3.4, 2.1),
+                        at(-6., 2.1),
+                        at(-6., -2.1),
+                    ],
+                    stroke,
+                ));
                 if self == Icon::Volume {
-                    let r = rect.width() * 0.2;
-                    for k in 1..=2 {
-                        let rr = r * k as f32 + rect.width() * 0.10;
-                        arc(
-                            painter,
-                            p(x0 + w + 1.0, ym),
-                            rr,
-                            -std::f64::consts::FRAC_PI_3,
-                            std::f64::consts::FRAC_PI_3,
-                            Stroke::new(1.6, color),
-                        );
+                    for radius in [2.8, 5.7] {
+                        arc(painter, at(0.7, 0.), radius * u, -0.85, 0.85, stroke);
                     }
                 } else {
-                    painter.line_segment(
-                        [p(x0 + w + 5.0, y0 + 3.0), p(x2 - 1.0, y1 - 3.0)],
-                        Stroke::new(2.0, Palette::DANGER),
-                    );
+                    painter.line_segment([at(3.0, -2.3), at(7.0, 2.3)], stroke);
+                    painter.line_segment([at(7.0, -2.3), at(3.0, 2.3)], stroke);
                 }
             }
             Icon::Film => {
@@ -284,44 +386,67 @@ impl Icon {
     }
 }
 
-/// Стилизованная кнопка-иконка: квадрат с плашкой на ховере.
-/// Подсветка показывает кликабельность, даже когда действие пока недоступно.
+impl Icon {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Play => "Воспроизвести",
+            Self::Pause => "Пауза",
+            Self::StepBack => "Кадр назад",
+            Self::StepForward => "Кадр вперёд",
+            Self::SkipToStart => "В начало",
+            Self::SkipToEnd => "В конец",
+            Self::Undo => "Отменить",
+            Self::Redo => "Повторить",
+            Self::Plus => "Увеличить",
+            Self::Minus => "Уменьшить",
+            Self::Close => "Закрыть",
+            Self::Magnet => "Выключить магнит",
+            Self::MagnetOff => "Включить магнит",
+            Self::Volume => "Заглушить дорожку",
+            Self::VolumeMuted => "Включить дорожку",
+            Self::Film => "Видео",
+            Self::MusicNote => "Звук",
+            Self::ChevronDown => "Открыть список",
+            Self::Fit => "Уместить на экране",
+            Self::Split => "Разделить клип",
+            Self::More => "Управление дорожкой",
+            Self::Lock => "Заблокировано",
+            Self::Unlock => "Разблокировано",
+            Self::Eye => "Видео видно",
+            Self::EyeOff => "Видео скрыто",
+            Self::Export => "Экспорт",
+            Self::Link => "Связано",
+            Self::Alert => "Предупреждение",
+        }
+    }
+}
+
+pub fn paint_button(
+    ui: &Ui,
+    rect: Rect,
+    response: &egui::Response,
+    icon: Icon,
+    kind: Control,
+    enabled: bool,
+) {
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, icon.label()));
+    let color = theme::paint_control(ui, rect, response, kind, enabled);
+    let size = rect
+        .size()
+        .min_elem()
+        .min(if kind == Control::Primary { 18. } else { 16. });
+    icon.paint(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), Vec2::splat(size)),
+        color,
+    );
+}
+
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: Vec2, enabled: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-
-    let bg = if resp.is_pointer_button_down_on() {
-        Palette::SURFACE_PRESSED
-    } else if resp.hovered() {
-        if enabled {
-            Palette::SURFACE_HOVER
-        } else {
-            Palette::SURFACE // недоступная кнопка всё равно подсвечивается
-        }
-    } else {
-        Color32::TRANSPARENT
-    };
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
-    }
-
-    let color = if enabled {
-        if resp.hovered() {
-            Palette::TEXT
-        } else {
-            Palette::TEXT_DIM
-        }
-    } else {
-        Palette::TEXT_FAINT
-    };
-
-    let pad = Vec2::new(size.x * 0.24, size.y * 0.26);
-    icon.paint(ui.painter(), rect.shrink2(pad), color);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(if enabled {
-            egui::CursorIcon::PointingHand
-        } else {
-            egui::CursorIcon::Default
-        });
-    }
-    resp
+    let (rect, r) = ui
+        .add_enabled_ui(enabled, |ui| ui.allocate_exact_size(size, Sense::click()))
+        .inner;
+    paint_button(ui, rect, &r, icon, Control::Quiet, enabled);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(icon.label())
 }
